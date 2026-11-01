@@ -89,7 +89,7 @@ class StartRequest(BaseModel):
     rgb_fps: float = 5.0
     depth_fps: float = 5.0
     radar_fps: float = 5.0
-    thermal_fps: float = 8.0
+    thermal_fps: float = 4.0
 
 
 class ReplayStartRequest(BaseModel):
@@ -185,7 +185,10 @@ preview_hub.add_listener(_on_preview_fanout)
 
 @app.get("/")
 async def index() -> FileResponse:
-    return FileResponse(STATIC_DIR / "index.html")
+    return FileResponse(
+        STATIC_DIR / "index.html",
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @app.get("/api/state")

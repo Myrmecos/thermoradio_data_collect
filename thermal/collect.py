@@ -216,7 +216,9 @@ class ThermalCollector:
         except ImportError as exc:
             raise RuntimeError("pyserial not installed") from exc
 
-        ser = serial.Serial(self.port, self.baud, timeout=1.0)
+        # Short timeout: read(65536) with timeout=1.0 waits up to 1s to fill the
+        # buffer and caps preview at ~1 Hz. Prefer in_waiting + brief poll.
+        ser = serial.Serial(self.port, self.baud, timeout=0.05)
         try:
             try:
                 ser.set_buffer_size(rx_size=1024 * 1024, tx_size=1024)
@@ -251,7 +253,11 @@ class ThermalCollector:
 
             try:
                 while not stop_event.is_set():
-                    chunk = ser.read(65536)
+                    waiting = ser.in_waiting
+                    if waiting:
+                        chunk = ser.read(waiting)
+                    else:
+                        chunk = ser.read(1)
                     if chunk:
                         buf += chunk.decode("utf-8", errors="replace")
                     # Keep only the newest complete temperature line so a UART
@@ -260,8 +266,6 @@ class ThermalCollector:
                     if last_nl < 0:
                         if len(buf) > 2_000_000:
                             buf = buf[-250_000:]
-                        if not chunk:
-                            time.sleep(0.005)
                         continue
                     completed, buf = buf[:last_nl], buf[last_nl + 1 :]
                     line = None
@@ -270,13 +274,9 @@ class ThermalCollector:
                             line = candidate
                             break
                     if line is None:
-                        if not chunk:
-                            time.sleep(0.005)
                         continue
                     now = time.perf_counter()
                     if now - last_tick < interval:
-                        if not chunk:
-                            time.sleep(0.005)
                         continue
                     obj = parse_tato_line(line)
                     if obj is None or "temperature" not in obj:

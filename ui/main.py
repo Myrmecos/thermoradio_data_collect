@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import queue
 import sys
+import time
 import tkinter as tk
 from pathlib import Path
 from tkinter import messagebox, scrolledtext, ttk
@@ -41,7 +42,10 @@ class CaptureApp(tk.Tk):
         self.var_rgb_fps = tk.StringVar(value="5")
         self.var_depth_fps = tk.StringVar(value="5")
         self.var_radar_fps = tk.StringVar(value="5")
-        self.var_thermal_fps = tk.StringVar(value="8")
+        self.var_thermal_fps = tk.StringVar(value="4")
+        self._hz_track: dict[str, dict] = {
+            k: {"t0": None, "n0": 0, "hz": None} for k in ("thermal", "radar", "rgb", "depth")
+        }
         self.var_session = tk.StringVar(value="(no session)")
 
         self.status_vars = {
@@ -73,7 +77,7 @@ class CaptureApp(tk.Tk):
             row=0, column=3, sticky="w", padx=8, pady=2
         )
 
-        frm_rates = ttk.LabelFrame(self, text="Frame rates Hz (default 5 to match radar)")
+        frm_rates = ttk.LabelFrame(self, text="Frame rates Hz (default 5; thermal 4)")
         frm_rates.pack(fill="x", **pad)
         ttk.Label(frm_rates, text="RGB").grid(row=0, column=0, sticky="e", padx=4)
         ttk.Entry(frm_rates, textvariable=self.var_rgb_fps, width=8).grid(row=0, column=1, sticky="w")
@@ -142,10 +146,33 @@ class CaptureApp(tk.Tk):
                     frames = extra.get("frames")
                     err = extra.get("error")
                     text = status
-                    if frames is not None:
-                        text = f"{status}  frames={frames}"
+                    tr = self._hz_track.get(modality)
+                    if tr is not None and frames is not None and status in ("live", "preview", "recording"):
+                        now = time.perf_counter()
+                        if tr["t0"] is None:
+                            tr["t0"] = now
+                            tr["n0"] = int(frames)
+                        else:
+                            dt = now - float(tr["t0"])
+                            dn = int(frames) - int(tr["n0"])
+                            if dt >= 1.0 and dn >= 0:
+                                tr["hz"] = dn / dt
+                                tr["t0"] = now
+                                tr["n0"] = int(frames)
+                    elif tr is not None and status in ("idle", "stopped", "starting", "error"):
+                        tr["t0"] = None
+                        tr["n0"] = 0
+                        tr["hz"] = None
                     if err:
                         text = f"{status}: {err}"
+                    else:
+                        bits = []
+                        if frames is not None:
+                            bits.append(f"n={frames}")
+                        if tr and tr.get("hz") is not None:
+                            bits.append(f"{tr['hz']:.1f} Hz")
+                        if bits:
+                            text = f"{status}  {'  '.join(bits)}"
                     if modality in self.status_vars:
                         self.status_vars[modality].set(text)
                 elif kind == "session":
@@ -178,7 +205,7 @@ class CaptureApp(tk.Tk):
             rgb_fps=_fps(self.var_rgb_fps, 5.0),
             depth_fps=_fps(self.var_depth_fps, 5.0),
             radar_fps=_fps(self.var_radar_fps, 5.0),
-            thermal_fps=_fps(self.var_thermal_fps, 8.0),
+            thermal_fps=_fps(self.var_thermal_fps, 4.0),
             data_root=THERMO_ROOT / "data",
         )
         if not any((cfg.thermal, cfg.radar, cfg.rgb, cfg.depth)):

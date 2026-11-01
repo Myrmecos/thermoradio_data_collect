@@ -13,6 +13,14 @@
     rgb: $("stRgb"),
     depth: $("stDepth"),
   };
+  // Client-side measured preview Hz from WebSocket frame arrivals (no capture load).
+  const hzTrack = {
+    thermal: { times: [], hz: null, status: "idle", frames: null, error: null },
+    radar: { times: [], hz: null, status: "idle", frames: null, error: null },
+    rgb: { times: [], hz: null, status: "idle", frames: null, error: null },
+    depth: { times: [], hz: null, status: "idle", frames: null, error: null },
+  };
+  const HZ_WINDOW_MS = 2000;
 
   const btnPreview = $("btnPreview");
   const btnRecord = $("btnRecord");
@@ -54,9 +62,9 @@
       radar_data_port: $("dataPort").value.trim(),
       thermal_port: $("thermalPort").value.trim(),
       realsense_serial: $("rsSerial").value.trim(),
-      rgb_fps: Number($("rgbFps").value) || 5,
-      depth_fps: Number($("depthFps").value) || 5,
-      radar_fps: Number($("radarFps").value) || 5,
+      rgb_fps: Number($("rgbFps").value) || 8,
+      depth_fps: Number($("depthFps").value) || 8,
+      radar_fps: Number($("radarFps").value) || 8,
       thermal_fps: Number($("thermalFps").value) || 8,
     };
   }
@@ -104,13 +112,47 @@
     replaySpeed.disabled = capturing;
   }
 
-  function setStatus(modality, status, extra = {}) {
+  function renderStatus(modality) {
     const el = statusMap[modality];
-    if (!el) return;
-    let text = status;
-    if (extra.frames != null) text = `${status}  frames=${extra.frames}`;
-    if (extra.error) text = `${status}: ${extra.error}`;
+    const tr = hzTrack[modality];
+    if (!el || !tr) return;
+    let text = tr.status || "idle";
+    if (tr.error) {
+      text = `${tr.status}: ${tr.error}`;
+    } else {
+      const bits = [];
+      if (tr.frames != null) bits.push(`n=${tr.frames}`);
+      if (tr.hz != null && Number.isFinite(tr.hz)) bits.push(`${tr.hz.toFixed(1)} Hz`);
+      if (bits.length) text = `${tr.status}  ${bits.join("  ")}`;
+    }
     el.textContent = text;
+  }
+
+  function setStatus(modality, status, extra = {}) {
+    const tr = hzTrack[modality];
+    if (!tr) return;
+    tr.status = status;
+    if (extra.frames != null) tr.frames = extra.frames;
+    if (Object.prototype.hasOwnProperty.call(extra, "error")) tr.error = extra.error || null;
+    if (status === "idle" || status === "stopped" || status === "starting") {
+      tr.times = [];
+      tr.hz = null;
+    }
+    renderStatus(modality);
+  }
+
+  function notePreviewHz(modality) {
+    const tr = hzTrack[modality];
+    if (!tr) return;
+    const now = performance.now();
+    tr.times.push(now);
+    const cutoff = now - HZ_WINDOW_MS;
+    while (tr.times.length && tr.times[0] < cutoff) tr.times.shift();
+    if (tr.times.length >= 2) {
+      const dt = (tr.times[tr.times.length - 1] - tr.times[0]) / 1000;
+      tr.hz = dt > 1e-6 ? (tr.times.length - 1) / dt : null;
+    }
+    renderStatus(modality);
   }
 
   function showFrame(modality, jpegB64) {
@@ -119,6 +161,7 @@
     img.src = `data:image/jpeg;base64,${jpegB64}`;
     img.classList.add("show");
     img.closest(".stage")?.classList.add("has-frame");
+    notePreviewHz(modality);
   }
 
   function clearFrames() {
@@ -126,6 +169,10 @@
       img.classList.remove("show");
       img.removeAttribute("src");
       img.closest(".stage")?.classList.remove("has-frame");
+    });
+    Object.keys(hzTrack).forEach((k) => {
+      hzTrack[k].times = [];
+      hzTrack[k].hz = null;
     });
   }
 
