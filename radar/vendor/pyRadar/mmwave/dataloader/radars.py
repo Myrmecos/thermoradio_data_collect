@@ -98,30 +98,28 @@ class TI:
                 pass
         # self.data_port.close()
 
+    def _cli_cmd(self, cmd, settle_s=0.06):
+        """Fast CLI write (Visualizer-style short settle). No multi-second Done poll."""
+        self.cli_port.write((cmd + "\r\n").encode())
+        time.sleep(settle_s)
+        try:
+            n = self.cli_port.in_waiting
+            buf = self.cli_port.read(n) if n else b""
+        except Exception:
+            buf = b""
+        if self.verbose:
+            print(">>> " + cmd)
+            print(buf)
+        return buf
+
     def _configure_radar(self, config):
-        # Configure IWR1842 by serial port
+        # Send full .cfg except sensorStart. Keep it fast (~0.06s/cmd).
         for i in config:
-            # Skip empty line
-            if(i == ''):
+            if i == "" or (i and i[0] == "%"):
                 continue
-            # Skip comment line
-            if(i[0] == '%'):
-                continue
-            # Stop on sensorStart command
-            if (i == 'sensorStart'):
+            if i.strip() == "sensorStart":
                 break
-            # SDK CLI expects CR+LF on many Windows XDS110 setups
-            self.cli_port.write((i + '\r\n').encode())
-            time.sleep(0.05)
-            resp = self.cli_port.read(self.cli_port.in_waiting)
-            if (self.verbose):
-                print('>>> ' + i)
-                print(resp)
-            # Soft-check: demo firmware usually replies with b'Done'
-            if resp and b'Done' not in resp and b'done' not in resp.lower():
-                # Still continue; some firmwares only echo. Warn once per cmd.
-                if self.verbose and i not in ('sensorStop', 'flushCfg'):
-                    pass
+            self._cli_cmd(i, settle_s=0.06)
         self.initial_frame_sent = False
 
     def _initialize(self, config_file='./xwr18xx_profile.cfg'):
@@ -189,11 +187,7 @@ class TI:
     def setFrameCfg(self,num_frames):
         self.num_frames=num_frames
         i=f'frameCfg {self.chirp_start_idx} {self.chirp_end_idx} {self.num_loops} {self.num_frames} {self.frame_periodicity} {self.trigger_select} {self.trigger_delay}'
-        self.cli_port.write((i + '\r\n').encode())
-        time.sleep(0.05)
-        if (self.verbose):
-            print('>>> ' + i)
-            print(self.cli_port.read(self.cli_port.in_waiting))
+        return self._cli_cmd(i, settle_s=0.08)
 
     
     def startSensor(self):
@@ -201,19 +195,25 @@ class TI:
             start_cmd = 'sensorStart 0'
         else:
             start_cmd = 'sensorStart'
-        self.cli_port.write((start_cmd + '\r\n').encode())
-        time.sleep(0.2)
-        if (self.verbose):
-            print('>>> ' + start_cmd)
-            print(self.cli_port.read(self.cli_port.in_waiting))
+        # Slightly longer settle so we can see Done / Error -1.
+        resp = self._cli_cmd(start_cmd, settle_s=0.2)
+        time.sleep(0.05)
+        try:
+            n = self.cli_port.in_waiting
+            if n:
+                resp += self.cli_port.read(n)
+        except Exception:
+            pass
+        if resp and b"full configuration" in resp.lower():
+            print("Radar CLI: re-sending .cfg then sensorStart")
+            self._configure_radar(self.config)
+            self.initial_frame_sent = False
+            resp = self._cli_cmd("sensorStart", settle_s=0.2)
         self.initial_frame_sent = True
+        return resp
 
     def stopSensor(self):
-        self.cli_port.write(('sensorStop\r\n').encode())
-        time.sleep(0.1)
-        if (self.verbose):
-            print('>>> sensorStop')
-            print(self.cli_port.read(self.cli_port.in_waiting))
+        return self._cli_cmd("sensorStop", settle_s=0.08)
 
     def _read_buffer(self):
         """

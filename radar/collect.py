@@ -568,19 +568,70 @@ class RadarIQCollector:
         if self.dca is None or self.radar is None:
             raise RuntimeError("Call connect() and configure() before streaming.")
 
-        self._flush_udp()
+        bytes_needed = self._expected_raw_int16(1, self.adc_params) * 2
+        period_ms = float(self.adc_params.get("frame_periodicity", 200.0))
+        timeout_s = max(1.2, period_ms / 1000.0 * 4.0)
+
+        try:
+            self.dca.data_socket.setsockopt(
+                socket.SOL_SOCKET, socket.SO_RCVBUF, 8 * 1024 * 1024
+            )
+        except OSError:
+            pass
+
+        # Listen BEFORE sensorStart so the first LVDS burst is not dropped.
+        packet_buf: list = []
+        recv_stop = threading.Event()
+        recv_err: list = []
+
+        def _recv_loop() -> None:
+            sock = self.dca.data_socket
+            sock.settimeout(0.2)
+            try:
+                while not recv_stop.is_set() and not stop_event.is_set():
+                    try:
+                        data, _ = sock.recvfrom(4096)
+                        if len(data) > 10:
+                            packet_buf.append(data)
+                    except socket.timeout:
+                        continue
+                    except OSError as exc:
+                        if not recv_stop.is_set():
+                            recv_err.append(exc)
+                        return
+            finally:
+                try:
+                    sock.settimeout(None)
+                except OSError:
+                    pass
+
         try:
             self.dca.stream_stop()
         except Exception:
             pass
+        try:
+            self.radar.stopSensor()
+        except Exception:
+            pass
         time.sleep(0.05)
-        self.dca.stream_start()
-        self.radar.startSensor()
+        self._flush_udp()
 
-        period_ms = float(self.adc_params.get("frame_periodicity", 200.0))
-        timeout_s = max(2.0, period_ms / 1000.0 * 4.0)
+        thr = threading.Thread(target=_recv_loop, name="dca-udp-recv", daemon=True)
+        thr.start()
+        time.sleep(0.05)
+        status = self.dca.stream_start()
+        print(f"Radar: DCA stream_start → {status}")
+        time.sleep(0.05)
+        try:
+            self.radar.initial_frame_sent = False
+        except Exception:
+            pass
+        start_reply = self.radar.startSensor()
+        print(f"Radar: sensorStart → {start_reply!r}")
+
         idx = 0
         preview_n = 0
+        miss = 0
         writer = None
         f = None
         out_dir: Optional[Path] = None
@@ -610,12 +661,72 @@ class RadarIQCollector:
             writer.writerow(["index", "wall_time_iso", "perf_counter_s", "session_rel_s"])
             return True
 
+        def _pop_frame() -> Optional[np.ndarray]:
+            have = sum(max(0, len(p) - 10) for p in packet_buf)
+            if have < bytes_needed:
+                return None
+            snap = list(packet_buf)
+            raw_u16 = _assemble_dca_packets(snap, bytes_needed)
+            # Drop packets whose payload we consumed (by seq).
+            used = 0
+            remain: list = []
+            for p in packet_buf:
+                if used < bytes_needed and len(p) > 10:
+                    used += len(p) - 10
+                    continue
+                remain.append(p)
+            packet_buf.clear()
+            packet_buf.extend(remain)
+            if raw_u16.size < bytes_needed // 2:
+                return None
+            return raw_u16.view(np.int16)
+
         try:
             while not stop_event.is_set():
-                raw = self._read_one_frame_udp(timeout_s=timeout_s)
+                if recv_err:
+                    raise RuntimeError(f"UDP receive failed: {recv_err[0]}") from recv_err[0]
+                t_end = time.time() + timeout_s
+                raw = None
+                while time.time() < t_end and not stop_event.is_set():
+                    raw = _pop_frame()
+                    if raw is not None:
+                        break
+                    time.sleep(0.01)
                 if raw is None:
+                    miss += 1
+                    have = sum(max(0, len(p) - 10) for p in packet_buf)
+                    if miss in (1, 2, 5) or miss % 10 == 0:
+                        print(
+                            f"Radar: waiting LVDS "
+                            f"(miss={miss}, have={have}/{bytes_needed} B, pkts={len(packet_buf)})"
+                        )
+                    # One quick recovery if sensor never came up.
+                    if miss == 2 and have == 0:
+                        print("Radar: no UDP yet — quick cfg + sensorStart retry")
+                        try:
+                            self.radar.stopSensor()
+                        except Exception:
+                            pass
+                        self.radar._configure_radar(self.radar.config)
+                        try:
+                            self.radar.setFrameCfg(self.num_frames)
+                        except Exception:
+                            pass
+                        try:
+                            self.radar.initial_frame_sent = False
+                        except Exception:
+                            pass
+                        packet_buf.clear()
+                        retry = self.radar.startSensor()
+                        print(f"Radar: sensorStart retry → {retry!r}")
                     continue
-                iq = self._frame_raw_to_iq(raw)
+                miss = 0
+                try:
+                    iq = self._frame_raw_to_iq(raw)
+                except Exception as exc:
+                    print(f"Radar: organize failed: {exc}")
+                    packet_buf.clear()
+                    continue
                 now_perf = time.perf_counter()
                 if on_preview is not None:
                     try:
@@ -623,8 +734,8 @@ class RadarIQCollector:
                             "radar",
                             {"iq": iq, "adc_params": dict(self.adc_params)},
                         )
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        print(f"Radar preview error: {exc}")
                 preview_n += 1
                 if _ensure_writer() and out_dir is not None and writer is not None and f is not None:
                     np.save(out_dir / f"iq_{idx:06d}.npy", iq)
@@ -644,6 +755,8 @@ class RadarIQCollector:
                 elif on_frame is not None:
                     on_frame(preview_n - 1)
         finally:
+            recv_stop.set()
+            thr.join(timeout=2.0)
             if f is not None:
                 f.close()
             self.stop()
