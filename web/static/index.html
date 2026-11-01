@@ -1,0 +1,115 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>ThermoRadio Capture</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/app.css" />
+</head>
+<body>
+  <div class="grain" aria-hidden="true"></div>
+  <header class="top">
+    <div class="brand-block">
+      <p class="brand">ThermoRadio</p>
+      <p class="tagline">Multi-modal capture &amp; live preview</p>
+    </div>
+    <div class="session-chip">
+      <span class="dot" id="runDot"></span>
+      <span id="sessionLabel">(idle)</span>
+    </div>
+  </header>
+
+  <main class="layout">
+    <aside class="panel controls">
+      <h2>Modalities</h2>
+      <label class="check"><input type="checkbox" id="modThermal" checked /> Thermal</label>
+      <label class="check"><input type="checkbox" id="modRadar" checked /> Radar I/Q</label>
+      <label class="check"><input type="checkbox" id="modRgb" checked /> RGB</label>
+      <label class="check"><input type="checkbox" id="modDepth" checked /> Depth</label>
+
+      <h2>Frame rates (Hz)</h2>
+      <p class="hint">Defaults match radar (~5 Hz). RGB/depth are software-throttled; radar sets frameCfg period (min ~50 ms).</p>
+      <div class="fields rates">
+        <label>RGB <input id="rgbFps" type="number" min="0.1" max="60" step="0.5" value="5" /></label>
+        <label>Depth <input id="depthFps" type="number" min="0.1" max="60" step="0.5" value="5" /></label>
+        <label>Radar <input id="radarFps" type="number" min="0.5" max="20" step="0.5" value="5" /></label>
+        <label>Thermal <input id="thermalFps" type="number" min="0.1" max="16" step="0.5" value="4" /></label>
+      </div>
+
+      <h2>Ports</h2>
+      <div class="fields">
+        <label>Radar CLI <input id="cliPort" value="COM8" /></label>
+        <label>Radar data <input id="dataPort" value="COM9" /></label>
+        <label>Thermal COM <input id="thermalPort" value="COM6" /></label>
+        <label>RealSense SN <input id="rsSerial" placeholder="optional" /></label>
+      </div>
+
+      <div class="actions">
+        <button type="button" class="btn" id="btnPreview">Start preview</button>
+        <button type="button" class="btn primary" id="btnRecord">Start recording</button>
+        <button type="button" class="btn" id="btnStop" disabled>Stop</button>
+      </div>
+      <p class="hint" id="liveModeHint">Idle — preview shows selected modalities without saving; recording writes <code>data/YYYYMMDD_HHMMSS/</code>.</p>
+
+      <h2>Replay</h2>
+      <p class="hint">Pick a prior <code>data/YYYYMMDD_HHMMSS</code> session. Capture and replay cannot run together.</p>
+      <div class="fields">
+        <label class="full">Session
+          <select id="replaySession"></select>
+        </label>
+        <label>Speed
+          <input id="replaySpeed" type="number" min="0.25" max="8" step="0.25" value="1" />
+        </label>
+      </div>
+      <div class="actions replay-actions">
+        <button type="button" class="btn" id="btnReplayRefresh" title="Refresh list">↻</button>
+        <button type="button" class="btn primary" id="btnReplayPlay">Play</button>
+        <button type="button" class="btn" id="btnReplayPause" disabled>Pause</button>
+        <button type="button" class="btn" id="btnReplayStop" disabled>Stop</button>
+      </div>
+      <div class="scrub">
+        <input type="range" id="replayScrub" min="0" max="0" step="0.01" value="0" disabled />
+        <div class="scrub-meta">
+          <span id="replayTime">0.0 s</span>
+          <span id="replayDur">/ 0.0 s</span>
+        </div>
+      </div>
+
+      <h2>Status</h2>
+      <ul class="status-list" id="statusList">
+        <li data-mod="thermal"><span>thermal</span><em id="stThermal">idle</em></li>
+        <li data-mod="radar"><span>radar</span><em id="stRadar">idle</em></li>
+        <li data-mod="rgb"><span>rgb</span><em id="stRgb">idle</em></li>
+        <li data-mod="depth"><span>depth</span><em id="stDepth">idle</em></li>
+      </ul>
+
+      <h2>Log</h2>
+      <pre class="log" id="logBox"></pre>
+    </aside>
+
+    <section class="feeds" aria-label="Live modality previews">
+      <figure class="feed" data-feed="rgb">
+        <figcaption>RGB</figcaption>
+        <div class="stage"><img id="imgRgb" alt="RGB preview" /><div class="empty">Waiting</div></div>
+      </figure>
+      <figure class="feed" data-feed="depth">
+        <figcaption>Depth</figcaption>
+        <div class="stage"><img id="imgDepth" alt="Depth preview" /><div class="empty">Waiting</div></div>
+      </figure>
+      <figure class="feed" data-feed="radar">
+        <figcaption>Radar I/Q</figcaption>
+        <div class="stage"><img id="imgRadar" alt="Radar I/Q preview" /><div class="empty">Waiting</div></div>
+      </figure>
+      <figure class="feed" data-feed="thermal">
+        <figcaption>Thermal</figcaption>
+        <div class="stage"><img id="imgThermal" alt="Thermal preview" /><div class="empty">Waiting</div></div>
+      </figure>
+    </section>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

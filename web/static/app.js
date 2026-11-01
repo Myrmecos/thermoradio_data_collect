@@ -1,0 +1,424 @@
+(() => {
+  const $ = (id) => document.getElementById(id);
+
+  const imgMap = {
+    rgb: $("imgRgb"),
+    depth: $("imgDepth"),
+    radar: $("imgRadar"),
+    thermal: $("imgThermal"),
+  };
+  const statusMap = {
+    thermal: $("stThermal"),
+    radar: $("stRadar"),
+    rgb: $("stRgb"),
+    depth: $("stDepth"),
+  };
+
+  const btnPreview = $("btnPreview");
+  const btnRecord = $("btnRecord");
+  const btnStop = $("btnStop");
+  const btnReplayPlay = $("btnReplayPlay");
+  const btnReplayPause = $("btnReplayPause");
+  const btnReplayStop = $("btnReplayStop");
+  const btnReplayRefresh = $("btnReplayRefresh");
+  const replaySession = $("replaySession");
+  const replaySpeed = $("replaySpeed");
+  const replayScrub = $("replayScrub");
+  const replayTime = $("replayTime");
+  const replayDur = $("replayDur");
+  const liveModeHint = $("liveModeHint");
+  const logBox = $("logBox");
+  const sessionLabel = $("sessionLabel");
+  const runDot = $("runDot");
+
+  let ws = null;
+  let pingTimer = null;
+  let capturing = false;
+  let recording = false;
+  let replaying = false;
+  let replayPaused = false;
+  let scrubbing = false;
+
+  function appendLog(msg) {
+    logBox.textContent += `${msg}\n`;
+    logBox.scrollTop = logBox.scrollHeight;
+  }
+
+  function modalityBody() {
+    return {
+      thermal: $("modThermal").checked,
+      radar: $("modRadar").checked,
+      rgb: $("modRgb").checked,
+      depth: $("modDepth").checked,
+      radar_cli_port: $("cliPort").value.trim(),
+      radar_data_port: $("dataPort").value.trim(),
+      thermal_port: $("thermalPort").value.trim(),
+      realsense_serial: $("rsSerial").value.trim(),
+      rgb_fps: Number($("rgbFps").value) || 5,
+      depth_fps: Number($("depthFps").value) || 5,
+      radar_fps: Number($("radarFps").value) || 5,
+      thermal_fps: Number($("thermalFps").value) || 4,
+    };
+  }
+
+  function updateLiveHint() {
+    if (recording) {
+      liveModeHint.textContent = "Recording — saving selected modalities to disk.";
+    } else if (capturing) {
+      liveModeHint.textContent =
+        "Preview only — live display, not saving. Click Start recording anytime.";
+    } else {
+      liveModeHint.innerHTML =
+        'Idle — preview shows selected modalities without saving; recording writes <code>data/YYYYMMDD_HHMMSS/</code>.';
+    }
+  }
+
+  function setLiveState({ running, isRecording, session }) {
+    capturing = !!running;
+    recording = !!isRecording && capturing;
+    btnPreview.disabled = capturing || replaying;
+    btnRecord.disabled = replaying || (capturing && recording);
+    btnStop.disabled = !capturing;
+    btnRecord.textContent = capturing && !recording ? "Start recording" : "Start recording";
+    runDot.classList.toggle("live", capturing && !replaying);
+    runDot.classList.toggle("replay", replaying && !capturing);
+    runDot.classList.toggle("rec", recording);
+    if (session) {
+      sessionLabel.textContent = session;
+    } else if (capturing && !recording) {
+      sessionLabel.textContent = "(preview)";
+    } else if (!capturing && !replaying) {
+      sessionLabel.textContent = "(idle)";
+    }
+    updateLiveHint();
+    updateReplayButtons();
+  }
+
+  function updateReplayButtons() {
+    const hasSession = !!replaySession.value;
+    btnReplayPlay.disabled = capturing || !hasSession;
+    btnReplayPause.disabled = !replaying;
+    btnReplayStop.disabled = !replaying && !replayPaused;
+    replayScrub.disabled = !replaying && Number(replayScrub.max) <= 0;
+    replaySession.disabled = replaying;
+    replaySpeed.disabled = capturing;
+  }
+
+  function setStatus(modality, status, extra = {}) {
+    const el = statusMap[modality];
+    if (!el) return;
+    let text = status;
+    if (extra.frames != null) text = `${status}  frames=${extra.frames}`;
+    if (extra.error) text = `${status}: ${extra.error}`;
+    el.textContent = text;
+  }
+
+  function showFrame(modality, jpegB64) {
+    const img = imgMap[modality];
+    if (!img || !jpegB64) return;
+    img.src = `data:image/jpeg;base64,${jpegB64}`;
+    img.classList.add("show");
+    img.closest(".stage")?.classList.add("has-frame");
+  }
+
+  function clearFrames() {
+    Object.values(imgMap).forEach((img) => {
+      img.classList.remove("show");
+      img.removeAttribute("src");
+      img.closest(".stage")?.classList.remove("has-frame");
+    });
+  }
+
+  function applyReplayState(st) {
+    if (!st) return;
+    replaying = !!st.playing || !!st.paused;
+    replayPaused = !!st.paused;
+    const dur = Number(st.duration_s) || 0;
+    const t = Number(st.t_rel) || 0;
+    if (!scrubbing) {
+      replayScrub.max = String(Math.max(dur, 0));
+      replayScrub.value = String(Math.min(t, dur));
+    }
+    replayTime.textContent = `${t.toFixed(1)} s`;
+    replayDur.textContent = `/ ${dur.toFixed(1)} s`;
+    if (st.session && replaying) {
+      sessionLabel.textContent = `replay:${st.session}`;
+    }
+    if (st.speed != null && document.activeElement !== replaySpeed) {
+      replaySpeed.value = String(st.speed);
+    }
+    if (st.counts) {
+      Object.entries(st.counts).forEach(([mod, n]) => {
+        if (statusMap[mod]) {
+          const tag = st.playing ? "replay" : st.paused ? "paused" : "idle";
+          setStatus(mod, tag, { frames: n });
+        }
+      });
+    }
+    if (!st.playing && !st.paused) {
+      replaying = false;
+      replayPaused = false;
+      if (!capturing) sessionLabel.textContent = st.session ? `replay:${st.session}` : "(idle)";
+    }
+    runDot.classList.toggle("live", capturing && !replaying);
+    runDot.classList.toggle("replay", replaying && !capturing);
+    updateReplayButtons();
+    btnReplayPause.textContent = replayPaused ? "Resume" : "Pause";
+  }
+
+  async function refreshSessions(preferId) {
+    try {
+      const res = await fetch("/api/sessions");
+      const data = await res.json();
+      const sessions = data.sessions || [];
+      const prev = preferId || replaySession.value;
+      replaySession.innerHTML = "";
+      if (!sessions.length) {
+        const opt = document.createElement("option");
+        opt.value = "";
+        opt.textContent = "(no sessions)";
+        replaySession.appendChild(opt);
+      } else {
+        sessions.forEach((s) => {
+          const opt = document.createElement("option");
+          opt.value = s.id;
+          const mods = (s.modalities || []).join("+") || "empty";
+          opt.textContent = `${s.id}  ${s.duration_s}s  [${mods}]`;
+          replaySession.appendChild(opt);
+        });
+        if (prev && [...replaySession.options].some((o) => o.value === prev)) {
+          replaySession.value = prev;
+        }
+      }
+      updateReplayButtons();
+    } catch (err) {
+      appendLog(`Session list error: ${err}`);
+    }
+  }
+
+  function connectWs() {
+    const proto = location.protocol === "https:" ? "wss" : "ws";
+    ws = new WebSocket(`${proto}://${location.host}/ws`);
+    ws.onopen = () => appendLog("WebSocket connected");
+    ws.onclose = () => {
+      appendLog("WebSocket disconnected — retrying…");
+      clearTimeout(pingTimer);
+      setTimeout(connectWs, 1500);
+    };
+    ws.onerror = () => {};
+    ws.onmessage = (ev) => {
+      let msg;
+      try {
+        msg = JSON.parse(ev.data);
+      } catch {
+        return;
+      }
+      if (msg.type === "hello") {
+        setLiveState({
+          running: !!msg.running,
+          isRecording: !!msg.recording,
+          session: msg.session,
+        });
+        if (msg.modalities) {
+          Object.entries(msg.modalities).forEach(([k, v]) => {
+            setStatus(k, v.status || "idle", v);
+          });
+        }
+        applyReplayState(msg.replay);
+      } else if (msg.type === "session") {
+        setLiveState({
+          running: !!msg.running,
+          isRecording: !!msg.recording,
+          session: msg.session,
+        });
+        if (!msg.running) refreshSessions();
+      } else if (msg.type === "status") {
+        setStatus(msg.modality, msg.status, msg);
+      } else if (msg.type === "log") {
+        appendLog(msg.message);
+      } else if (msg.type === "frame") {
+        showFrame(msg.modality, msg.jpeg_b64);
+      } else if (msg.type === "replay") {
+        applyReplayState(msg);
+      }
+    };
+    pingTimer = setInterval(() => {
+      if (ws && ws.readyState === WebSocket.OPEN) ws.send("ping");
+    }, 15000);
+  }
+
+  async function startPreview() {
+    clearFrames();
+    Object.keys(statusMap).forEach((k) => setStatus(k, "idle"));
+    btnPreview.disabled = true;
+    try {
+      const res = await fetch("/api/preview/start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(modalityBody()),
+      });
+      const data = await res.json();
+      if (!data.ok) {
+        appendLog(`Preview failed: ${data.error || res.status}`);
+        btnPreview.disabled = false;
+        return;
+      }
+      setLiveState({ running: true, isRecording: false, session: null });
+      appendLog("Preview started (not recording)");
+    } catch (err) {
+      appendLog(`Preview error: ${err}`);
+      btnPreview.disabled = false;
+    }
+  }
+
+  async function startRecording() {
+    if (!capturing) clearFrames();
+    btnRecord.disabled = true;
+    try {
+      const res = await fetch("/api/record/start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(modalityBody()),
+      });
+      const data = await res.json();
+      if (!data.ok) {
+        appendLog(`Record failed: ${data.error || res.status}`);
+        btnRecord.disabled = capturing && recording;
+        return;
+      }
+      setLiveState({
+        running: true,
+        isRecording: true,
+        session: data.session,
+      });
+      appendLog(`Recording → ${data.session}`);
+    } catch (err) {
+      appendLog(`Record error: ${err}`);
+      btnRecord.disabled = false;
+    }
+  }
+
+  async function stopLive() {
+    btnStop.disabled = true;
+    appendLog("Stopping…");
+    try {
+      await fetch("/api/stop", { method: "POST" });
+    } catch (err) {
+      appendLog(`Stop error: ${err}`);
+      btnStop.disabled = false;
+    }
+  }
+
+  async function replayPlay() {
+    const session_id = replaySession.value;
+    if (!session_id) return;
+    clearFrames();
+    try {
+      const res = await fetch("/api/replay/start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          session_id,
+          speed: Number(replaySpeed.value) || 1,
+        }),
+      });
+      const data = await res.json();
+      if (!data.ok) {
+        appendLog(`Replay failed: ${data.error || res.status}`);
+        return;
+      }
+      applyReplayState(data.replay);
+      appendLog(`Replay → ${session_id}`);
+    } catch (err) {
+      appendLog(`Replay error: ${err}`);
+    }
+  }
+
+  async function replayPauseToggle() {
+    const endpoint = replayPaused ? "/api/replay/resume" : "/api/replay/pause";
+    try {
+      const res = await fetch(endpoint, { method: "POST" });
+      const data = await res.json();
+      applyReplayState(data.replay);
+    } catch (err) {
+      appendLog(`Replay pause error: ${err}`);
+    }
+  }
+
+  async function replayStop() {
+    try {
+      const res = await fetch("/api/replay/stop", { method: "POST" });
+      const data = await res.json();
+      applyReplayState(data.replay);
+      appendLog("Replay stopped.");
+    } catch (err) {
+      appendLog(`Replay stop error: ${err}`);
+    }
+  }
+
+  let seekTimer = null;
+  function onScrubInput() {
+    scrubbing = true;
+    const t = Number(replayScrub.value) || 0;
+    replayTime.textContent = `${t.toFixed(1)} s`;
+    clearTimeout(seekTimer);
+    seekTimer = setTimeout(async () => {
+      try {
+        const res = await fetch("/api/replay/seek", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ t_rel: t }),
+        });
+        const data = await res.json();
+        applyReplayState(data.replay);
+      } catch (err) {
+        appendLog(`Seek error: ${err}`);
+      } finally {
+        scrubbing = false;
+      }
+    }, 80);
+  }
+
+  replaySpeed.addEventListener("change", async () => {
+    if (!replaying) return;
+    try {
+      const res = await fetch("/api/replay/speed", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ speed: Number(replaySpeed.value) || 1 }),
+      });
+      const data = await res.json();
+      applyReplayState(data.replay);
+    } catch (err) {
+      appendLog(`Speed error: ${err}`);
+    }
+  });
+
+  btnPreview.addEventListener("click", startPreview);
+  btnRecord.addEventListener("click", startRecording);
+  btnStop.addEventListener("click", stopLive);
+  btnReplayPlay.addEventListener("click", replayPlay);
+  btnReplayPause.addEventListener("click", replayPauseToggle);
+  btnReplayStop.addEventListener("click", replayStop);
+  btnReplayRefresh.addEventListener("click", () => refreshSessions());
+  replayScrub.addEventListener("input", onScrubInput);
+  replaySession.addEventListener("change", updateReplayButtons);
+
+  fetch("/api/state")
+    .then((r) => r.json())
+    .then((s) => {
+      setLiveState({
+        running: !!s.running,
+        isRecording: !!s.recording,
+        session: s.session,
+      });
+      (s.logs || []).forEach(appendLog);
+      Object.entries(s.modalities || {}).forEach(([k, v]) => setStatus(k, v.status || "idle", v));
+      applyReplayState(s.replay);
+    })
+    .catch(() => {})
+    .finally(() => {
+      refreshSessions();
+      connectWs();
+    });
+})();
