@@ -89,7 +89,7 @@ class StartRequest(BaseModel):
     rgb_fps: float = 5.0
     depth_fps: float = 5.0
     radar_fps: float = 5.0
-    thermal_fps: float = 4.0
+    thermal_fps: float = 8.0
 
 
 class ReplayStartRequest(BaseModel):
@@ -150,7 +150,13 @@ def _on_preview(modality: str, payload: Any) -> None:
         elif modality == "depth":
             preview_hub.publish_bgr("depth", depth_u16_to_bgr(payload))
         elif modality == "radar":
-            preview_hub.publish_bgr("radar", iq_frame_to_bgr(payload))
+            if isinstance(payload, dict) and "iq" in payload:
+                preview_hub.publish_bgr(
+                    "radar",
+                    iq_frame_to_bgr(payload["iq"], adc=payload.get("adc_params")),
+                )
+            else:
+                preview_hub.publish_bgr("radar", iq_frame_to_bgr(payload))
         elif modality == "thermal":
             if isinstance(payload, dict):
                 title = "Thermal ready" if payload.get("ready") else "Thermal not ready"

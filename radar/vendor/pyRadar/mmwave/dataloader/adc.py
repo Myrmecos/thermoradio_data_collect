@@ -199,7 +199,7 @@ class DCA1000:
     def AWR2243_read_config (config_file_name):
         global CFG_PARAMS
         global ADC_PARAMS
-        config = open(config_file_name,'r')
+        config = open(config_file_name, "r", encoding="utf-8", errors="replace")
         curProfileId=0
         chirpStartIdxFCF=0
         chirpEndIdxFCF=0
@@ -376,7 +376,7 @@ class DCA1000:
         ADC_file_subframeIdx_buf = []
         CC9_file_subframeIdx_buf = []
 
-        config = open(config_file_name,'r')
+        config = open(config_file_name, "r", encoding="utf-8", errors="replace")
 
         for line in config:
             #print("**** line from config file: \n" + line)

@@ -48,6 +48,8 @@ DEFAULT_ADC_PARAMS = {
     "samples": 64,
     "IQ": 2,
     "bytes": 2,
+    "sample_rate": 2000,  # ksps — matches iwr1843_lvds.cfg
+    "freq_slope": 60.0,  # MHz/us — R_max ≈ 5 m
 }
 
 
@@ -617,7 +619,10 @@ class RadarIQCollector:
                 now_perf = time.perf_counter()
                 if on_preview is not None:
                     try:
-                        on_preview("radar", iq)
+                        on_preview(
+                            "radar",
+                            {"iq": iq, "adc_params": dict(self.adc_params)},
+                        )
                     except Exception:
                         pass
                 preview_n += 1

@@ -67,21 +67,29 @@ def _adc_params(meta: dict[str, Any], iq: np.ndarray) -> dict[str, Any]:
     adc.setdefault("tx", max(1, chirps // max(1, int(adc.get("chirps", chirps)))))
     adc.setdefault("chirps", chirps // max(1, int(adc["tx"])))
     adc.setdefault("sample_rate", 2000)  # ksps in TI cfg
-    adc.setdefault("freq_slope", 100.0)  # MHz/us typical
+    adc.setdefault("freq_slope", 60.0)  # MHz/us — iwr1843_lvds.cfg (~5 m max)
     adc.setdefault("startFreq", 77)
     return adc
 
 
 def range_axis_m(num_samples: int, adc: dict[str, Any]) -> np.ndarray:
-    """Approximate range bins from TI profileCfg-style params."""
+    """Approximate range bin centers from TI profileCfg-style params."""
     c = 3e8
     # digOutSampleRate in profileCfg is ksps
     fs = float(adc["sample_rate"]) * 1e3
     slope = float(adc["freq_slope"]) * 1e12  # MHz/us -> Hz/s
     n = int(num_samples)
-    # range resolution ~ c * fs / (2 * slope * N)
+    # range resolution ~ c * fs / (2 * slope * N); unambiguous max = N * dr
     dr = c * fs / (2.0 * slope * n)
     return np.arange(n, dtype=np.float64) * dr
+
+
+def range_max_m(num_samples: int, adc: dict[str, Any]) -> float:
+    """Unambiguous max range (m) = c * fs / (2 * slope)."""
+    c = 3e8
+    fs = float(adc["sample_rate"]) * 1e3
+    slope = float(adc["freq_slope"]) * 1e12
+    return float(c * fs / (2.0 * slope))
 
 
 def compute_range_fft(frame: np.ndarray, window: bool = True) -> np.ndarray:
@@ -148,15 +156,15 @@ def plot_capture(
     frame = iq[frame_idx]
     sig = frame[chirp_idx, rx_idx]
     rng = range_axis_m(n_samples, adc)
+    r_max = range_max_m(n_samples, adc)
     rfft = compute_range_fft(frame)
     range_mag = np.mean(np.abs(rfft[:, :, :]), axis=0)  # (rx, samples)
-    # one-sided display for positive range bins
-    half = n_samples // 2
+    # Complex IQ: all N bins map to 0 … R_max (not N/2).
     num_tx = int(adc.get("tx", 3))
     rd = compute_range_doppler(frame, num_tx=num_tx, num_rx=n_rx)
 
     session = meta.get("iq_npy") or meta.get("timestamp_utc") or ""
-    title = f"frame={frame_idx}  shape={iq.shape}  {session}"
+    title = f"frame={frame_idx}  shape={iq.shape}  Rmax≈{r_max:.1f}m  {session}"
 
     fig, axes = plt.subplots(2, 2, figsize=(11, 8), constrained_layout=True)
     fig.suptitle(title, fontsize=11)
@@ -172,23 +180,30 @@ def plot_capture(
 
     ax = axes[0, 1]
     for r in range(n_rx):
-        ax.plot(rng[:half], 20 * np.log10(range_mag[r, :half] + 1e-6), label=f"RX{r}")
+        ax.plot(rng, 20 * np.log10(range_mag[r] + 1e-6), label=f"RX{r}")
     ax.set_title("Range FFT (avg over chirps)")
-    ax.set_xlabel("Range (m, approx)")
+    ax.set_xlabel("Range (m)")
     ax.set_ylabel("Magnitude (dB)")
+    ax.set_xlim(0, r_max)
+    for t_m in (0.5, 1, 2, 3, 4, 5):
+        if t_m <= r_max + 1e-6:
+            ax.axvline(t_m, color="0.5", linestyle=":", linewidth=0.8)
     ax.legend(loc="upper right", fontsize=8)
     ax.grid(True, alpha=0.3)
 
     ax = axes[1, 0]
     im = ax.imshow(
-        20 * np.log10(rd[:, :half] + 1e-6),
+        20 * np.log10(rd + 1e-6),
         aspect="auto",
         origin="lower",
-        extent=[rng[0], rng[half - 1], -rd.shape[0] / 2, rd.shape[0] / 2],
+        extent=[0.0, r_max, -rd.shape[0] / 2, rd.shape[0] / 2],
     )
     ax.set_title("Range–Doppler (TX0, RX-avg)")
-    ax.set_xlabel("Range (m, approx)")
+    ax.set_xlabel("Range (m)")
     ax.set_ylabel("Doppler bin")
+    for t_m in (0.5, 1, 2, 3, 4, 5):
+        if t_m <= r_max + 1e-6:
+            ax.axvline(t_m, color="w", linestyle=":", linewidth=0.6, alpha=0.5)
     fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04, label="dB")
 
     ax = axes[1, 1]

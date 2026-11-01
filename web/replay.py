@@ -170,7 +170,16 @@ def load_frame_bgr(ref: FrameRef) -> Optional[np.ndarray]:
             return depth_u16_to_bgr(raw)
         if ref.modality == "radar":
             iq = np.load(ref.path)
-            return iq_frame_to_bgr(iq)
+            adc = None
+            meta_path = ref.path.parent / "radar_meta.json"
+            if meta_path.is_file():
+                try:
+                    adc = json.loads(meta_path.read_text(encoding="utf-8")).get(
+                        "adc_params"
+                    )
+                except Exception:
+                    adc = None
+            return iq_frame_to_bgr(iq, adc=adc)
         if ref.modality == "thermal":
             grid = np.load(ref.path)
             return thermal_grid_to_bgr(grid)

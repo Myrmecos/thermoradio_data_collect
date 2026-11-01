@@ -83,7 +83,7 @@ class SessionConfig:
     rgb_fps: float = 5.0
     depth_fps: float = 5.0
     radar_fps: float = 5.0
-    thermal_fps: float = 4.0
+    thermal_fps: float = 8.0
     data_root: Path = DEFAULT_DATA_ROOT
 
 

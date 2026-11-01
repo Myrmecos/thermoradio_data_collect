@@ -125,7 +125,8 @@ class TI:
         self.initial_frame_sent = False
 
     def _initialize(self, config_file='./xwr18xx_profile.cfg'):
-        self.config = [line.rstrip('\r\n') for line in open(config_file)]
+        with open(config_file, encoding="utf-8", errors="replace") as f:
+            self.config = [line.rstrip("\r\n") for line in f]
         if self.connected:
             self._configure_radar(self.config)
 

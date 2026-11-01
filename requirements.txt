@@ -1,0 +1,11 @@
+numpy>=1.20
+pyserial>=3.5
+matplotlib>=3.5
+opencv-python-headless>=4.5
+pyrealsense2>=2.54
+pybind11>=2.10.0
+setuptools>=42
+fastapi>=0.110
+uvicorn[standard]>=0.27
+# Optional fast DCA1000 UDP extension (needs MSVC + FTDI D2XX on Windows):
+#   python -m pip install .\radar\vendor\pyRadar\fpga_udp

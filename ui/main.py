@@ -41,7 +41,7 @@ class CaptureApp(tk.Tk):
         self.var_rgb_fps = tk.StringVar(value="5")
         self.var_depth_fps = tk.StringVar(value="5")
         self.var_radar_fps = tk.StringVar(value="5")
-        self.var_thermal_fps = tk.StringVar(value="4")
+        self.var_thermal_fps = tk.StringVar(value="8")
         self.var_session = tk.StringVar(value="(no session)")
 
         self.status_vars = {
@@ -178,7 +178,7 @@ class CaptureApp(tk.Tk):
             rgb_fps=_fps(self.var_rgb_fps, 5.0),
             depth_fps=_fps(self.var_depth_fps, 5.0),
             radar_fps=_fps(self.var_radar_fps, 5.0),
-            thermal_fps=_fps(self.var_thermal_fps, 4.0),
+            thermal_fps=_fps(self.var_thermal_fps, 8.0),
             data_root=THERMO_ROOT / "data",
         )
         if not any((cfg.thermal, cfg.radar, cfg.rgb, cfg.depth)):

@@ -57,7 +57,7 @@
       rgb_fps: Number($("rgbFps").value) || 5,
       depth_fps: Number($("depthFps").value) || 5,
       radar_fps: Number($("radarFps").value) || 5,
-      thermal_fps: Number($("thermalFps").value) || 4,
+      thermal_fps: Number($("thermalFps").value) || 8,
     };
   }
 

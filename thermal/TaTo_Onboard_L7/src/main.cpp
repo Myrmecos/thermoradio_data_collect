@@ -80,15 +80,28 @@ std::string int_array_to_string(int int_array[], int size_of_array) {
     return oss.str();
 }
 
-std::string float_array_to_string(float float_array[], int size_of_array) {
-    std::ostringstream oss;
-    oss << "[";
-    for (int i = 0; i < size_of_array; i++) {
-        oss << float_array[i];
-        oss << ",";
+// Compact JSON array into a static buffer (avoids slow ostringstream + heap churn).
+// Returns bytes written (not including NUL), or -1 on overflow.
+static int float_array_to_json(char *dst, size_t dst_len, const float *vals, int n) {
+  if (dst_len < 4) {
+    return -1;
+  }
+  size_t pos = 0;
+  dst[pos++] = '[';
+  for (int i = 0; i < n; i++) {
+    // 1 decimal is enough for MLX (°C); keeps UART payload ~3–4 KB.
+    int w = snprintf(dst + pos, dst_len - pos, "%.1f,", vals[i]);
+    if (w < 0 || (size_t)w >= dst_len - pos) {
+      return -1;
     }
-    oss << "]";
-    return oss.str();
+    pos += (size_t)w;
+  }
+  if (pos + 1 >= dst_len) {
+    return -1;
+  }
+  dst[pos++] = ']';
+  dst[pos] = '\0';
+  return (int)pos;
 }
 
 std::string int16_array_to_string(int16_t int_array[], int size_of_array) {
@@ -290,33 +303,63 @@ void loop() {
     return;
   }
 
-  std::string temperature = float_array_to_string(
-      MLX_type==0 ? mlx90640To : mlx90641To,
-      MLX_type==0 ? 768 : 192);
+  // Fast path (ToF off): stream one compact JSON line from a static buffer.
+  // Avoids std::string += of ~4KB which was a major FPS bottleneck on ESP32-S3.
+  if (!tof_enabled) {
+    static char json_buf[6144];
+    const float *temps = (MLX_type == 0) ? mlx90640To : mlx90641To;
+    const int ntemps = (MLX_type == 0) ? 768 : 192;
+    int n = snprintf(json_buf, sizeof(json_buf), "{\"temperature\":");
+    if (n < 0) {
+      return;
+    }
+    int m = float_array_to_json(json_buf + n, sizeof(json_buf) - (size_t)n, temps, ntemps);
+    if (m < 0) {
+      return;
+    }
+    n += m;
+    if ((size_t)n + 2 >= sizeof(json_buf)) {
+      return;
+    }
+    json_buf[n++] = '}';
+    json_buf[n++] = '\n';
+    DataSerial.write((const uint8_t *)json_buf, (size_t)n);
+    num_samples++;
+    return;
+  }
+
+  std::string temperature;
+  {
+    static char arr_buf[5120];
+    const float *temps = (MLX_type == 0) ? mlx90640To : mlx90641To;
+    const int ntemps = (MLX_type == 0) ? 768 : 192;
+    if (float_array_to_json(arr_buf, sizeof(arr_buf), temps, ntemps) < 0) {
+      return;
+    }
+    temperature.assign(arr_buf);
+  }
   output += "{\"temperature\": " + temperature;
 
   // ============================== optional ToF ==============================
-  if (tof_enabled) {
-    output += ",";
-    VL53L7CX_ResultsData Results;
-    uint8_t NewDataReady = 0;
-    uint8_t status;
-    uint32_t wait_start = millis();
-    do {
-      status = sensor_vl53l7cx_top.vl53l7cx_check_data_ready(&NewDataReady);
-      if (millis() - wait_start > 200) {
-        break;  // don't block thermal stream forever
-      }
-    } while (!NewDataReady);
-
-    if ((!status) && (NewDataReady != 0)) {
-      status = sensor_vl53l7cx_top.vl53l7cx_get_ranging_data(&Results);
-      print_result(&Results, output);
-      VL53_reading_flag = true;
-    } else {
-      // keep JSON valid if ToF timed out this frame
-      output += "\"distance\": [],\"reflectance\": [],\"target_status\": []";
+  output += ",";
+  VL53L7CX_ResultsData Results;
+  uint8_t NewDataReady = 0;
+  uint8_t status;
+  uint32_t wait_start = millis();
+  do {
+    status = sensor_vl53l7cx_top.vl53l7cx_check_data_ready(&NewDataReady);
+    if (millis() - wait_start > 200) {
+      break;  // don't block thermal stream forever
     }
+  } while (!NewDataReady);
+
+  if ((!status) && (NewDataReady != 0)) {
+    status = sensor_vl53l7cx_top.vl53l7cx_get_ranging_data(&Results);
+    print_result(&Results, output);
+    VL53_reading_flag = true;
+  } else {
+    // keep JSON valid if ToF timed out this frame
+    output += "\"distance\": [],\"reflectance\": [],\"target_status\": []";
   }
 
   output += "}";

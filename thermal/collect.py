@@ -132,6 +132,15 @@ def fill_thermal_holes(grid: np.ndarray) -> np.ndarray:
 fill_thermal_chessboard_bilinear = fill_thermal_holes
 
 
+def finalize_thermal_grid(grid: np.ndarray) -> np.ndarray:
+    """
+    Per-frame thermal post-process for preview and disk:
+    fill chessboard holes from neighbors, then flip upside-down.
+    """
+    filled = fill_thermal_holes(np.asarray(grid, dtype=np.float32))
+    return np.flipud(filled)
+
+
 class ThermalCollector:
     """Start/stop interface matching other modalities."""
 
@@ -245,54 +254,66 @@ class ThermalCollector:
                     chunk = ser.read(65536)
                     if chunk:
                         buf += chunk.decode("utf-8", errors="replace")
-                    while True:
-                        nl = buf.find("\n")
-                        if nl < 0:
-                            if len(buf) > 2_000_000:
-                                buf = buf[-500_000:]
+                    # Keep only the newest complete temperature line so a UART
+                    # backlog cannot force us to JSON-parse every stale frame.
+                    last_nl = buf.rfind("\n")
+                    if last_nl < 0:
+                        if len(buf) > 2_000_000:
+                            buf = buf[-250_000:]
+                        if not chunk:
+                            time.sleep(0.005)
+                        continue
+                    completed, buf = buf[:last_nl], buf[last_nl + 1 :]
+                    line = None
+                    for candidate in reversed(completed.split("\n")):
+                        if '"temperature"' in candidate and candidate.lstrip().startswith("{"):
+                            line = candidate
                             break
-                        line, buf = buf[:nl], buf[nl + 1 :]
-                        obj = parse_tato_line(line)
-                        if obj is None or "temperature" not in obj:
-                            continue
-                        now = time.perf_counter()
-                        if now - last_tick < interval:
-                            continue
+                    if line is None:
+                        if not chunk:
+                            time.sleep(0.005)
+                        continue
+                    now = time.perf_counter()
+                    if now - last_tick < interval:
+                        if not chunk:
+                            time.sleep(0.005)
+                        continue
+                    obj = parse_tato_line(line)
+                    if obj is None or "temperature" not in obj:
+                        continue
+                    try:
+                        raw_grid = temperature_to_grid(obj["temperature"])
+                        # Per-frame only: fill holes, then flip (same array for preview + disk).
+                        grid = finalize_thermal_grid(raw_grid)
+                    except ValueError:
+                        continue
+                    last_tick = now
+                    if on_preview is not None:
                         try:
-                            raw_grid = temperature_to_grid(obj["temperature"])
-                            # Per-frame only: fill holes on this raw image, no temporal merge.
-                            grid = fill_thermal_holes(raw_grid)
-                        except ValueError:
-                            continue
-                        last_tick = now
-                        if on_preview is not None:
-                            try:
-                                on_preview("thermal", grid)
-                            except Exception:
-                                pass
-                        preview_n += 1
-                        if _ensure_writer() and out_dir is not None and writer is not None and f_ts is not None:
-                            np.save(out_dir / f"frame_{idx:06d}.npy", grid)
-                            tof = {
-                                k: np.asarray(obj[k])
-                                for k in ("distance", "reflectance", "target_status")
-                                if k in obj
-                            }
-                            if tof:
-                                np.savez_compressed(out_dir / f"tof_{idx:06d}.npz", **tof)
-                            t0 = float(getattr(record_gate, "t0_perf", now) or now)
-                            wall = datetime.now(timezone.utc).isoformat()
-                            writer.writerow(
-                                [idx, wall, f"{now:.9f}", f"{now - t0:.9f}"]
-                            )
-                            f_ts.flush()
-                            if on_frame is not None:
-                                on_frame(idx)
-                            idx += 1
-                        elif on_frame is not None:
-                            on_frame(preview_n - 1)
-                    if not chunk:
-                        time.sleep(0.01)
+                            on_preview("thermal", grid)
+                        except Exception:
+                            pass
+                    preview_n += 1
+                    if _ensure_writer() and out_dir is not None and writer is not None and f_ts is not None:
+                        np.save(out_dir / f"frame_{idx:06d}.npy", grid)
+                        tof = {
+                            k: np.asarray(obj[k])
+                            for k in ("distance", "reflectance", "target_status")
+                            if k in obj
+                        }
+                        if tof:
+                            np.savez_compressed(out_dir / f"tof_{idx:06d}.npz", **tof)
+                        t0 = float(getattr(record_gate, "t0_perf", now) or now)
+                        wall = datetime.now(timezone.utc).isoformat()
+                        writer.writerow(
+                            [idx, wall, f"{now:.9f}", f"{now - t0:.9f}"]
+                        )
+                        f_ts.flush()
+                        if on_frame is not None:
+                            on_frame(idx)
+                        idx += 1
+                    elif on_frame is not None:
+                        on_frame(preview_n - 1)
             finally:
                 if f_ts is not None:
                     f_ts.close()

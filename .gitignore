@@ -1,0 +1,12 @@
+﻿# ThermoRadio data captures
+data/
+__pycache__/
+*.pyc
+*.bin
+*.npy
+.venv/
+venv/
+*.egg-info/
+dist/
+build/
+.uv/
