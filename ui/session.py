@@ -322,6 +322,7 @@ class SessionOrchestrator:
 
     def _run_radar(self) -> None:
         self._emit("radar", "starting")
+        collector = None
         try:
             from radar.collect import RadarIQCollector
 
@@ -343,13 +344,17 @@ class SessionOrchestrator:
                 ),
                 on_preview=self._preview if self.on_preview else None,
             )
-            collector.stop()
-            collector.close()
             self._emit("radar", "stopped", frames=n)
         except Exception as exc:
             self._log(f"Radar error: {exc}")
             self._log(traceback.format_exc())
             self._emit("radar", "error", error=str(exc))
+        finally:
+            if collector is not None:
+                try:
+                    collector.close()
+                except Exception as exc:
+                    self._log(f"Radar close error: {exc}")
 
     def _run_thermal(self) -> None:
         self._emit("thermal", "starting")

@@ -154,6 +154,9 @@ class RadarIQCollector:
         self._iq: Optional[np.ndarray] = None
         self._capturing = False
         self._dry_run = False
+        self._did_stop = False
+        self._radar_cli_stopped = False
+        self._dca_stream_stopped = False
 
     def connect(self) -> None:
         """Open DCA1000 UDP sockets and reset FPGA."""
@@ -197,13 +200,22 @@ class RadarIQCollector:
             raise FileNotFoundError(self.dca_cfg)
 
         self.num_frames = int(num_frames)
-        self.radar = TI(
-            cli_loc=self.cli_port,
-            data_loc=self.data_port,
-            data_baud=921600,
-            config_file=str(self.radar_cfg),
-            verbose=self.verbose,
-        )
+        # A stuck sensorStop (CLI still inside the previous stop) raises here.
+        # DCA AR_RESET reboots the 1843; xds110reset does not.
+        for attempt in (1, 2):
+            try:
+                self.radar = TI(
+                    cli_loc=self.cli_port,
+                    data_loc=self.data_port,
+                    data_baud=921600,
+                    config_file=str(self.radar_cfg),
+                    verbose=self.verbose,
+                )
+                break
+            except RuntimeError as exc:
+                if attempt == 2 or "did not answer sensorStop" not in str(exc):
+                    raise
+                self._reboot_radar_over_dca()
         if frame_period_ms is not None:
             period = max(50.0, float(frame_period_ms))
             self.radar.frame_periodicity = period
@@ -310,7 +322,14 @@ class RadarIQCollector:
             if self.verbose:
                 print("DCA1000 stream_start:", status)
                 print("Starting sensor; listening for UDP...")
-            self.radar.startSensor()
+            start_reply = self.radar.startSensor()
+            if self.verbose:
+                print(f"sensorStart → {start_reply!r}")
+            if b"done" not in (start_reply or b"").lower():
+                raise RuntimeError(
+                    f"sensorStart was not acknowledged ({start_reply!r}). "
+                    "Radar will not emit LVDS."
+                )
             time.sleep(capture_s)
         finally:
             stop_evt.set()
@@ -354,18 +373,70 @@ class RadarIQCollector:
         if self.verbose and flushed:
             print(f"Flushed {flushed} stale UDP packets")
 
-    def stop(self) -> None:
-        """Stop radar sensor (frame count usually ends the DCA record)."""
+    def _reboot_radar_over_dca(self) -> bytes:
+        """
+        Reboot the IWR1843 from the DCA1000 AR_RESET pin and wait for mmwDemo:/>.
+
+        sensorStop while HW LVDS is active never prints Done; the CLI task
+        stays inside MmwDemo_stopSensor. XDS110 nRESET does not clear that.
+        The UART handle must stay open so the boot banner is not dropped.
+        """
+        if self.dca is None:
+            raise RuntimeError("DCA1000 is not connected; cannot AR_RESET the radar")
+        print("Radar CLI: stuck — DCA AR_RESET", flush=True)
+        status = self.dca.reset_radar()
+        print(f"Radar: DCA reset_radar → {status}", flush=True)
+        boot = TI.await_boot_prompt(self.cli_port, timeout_s=6.0)
+        print(f"Radar CLI: after AR_RESET {boot[-160:]!r}", flush=True)
+        if b"mmwdemo:/>" not in (boot or b"").lower():
+            raise RuntimeError(
+                f"DCA AR_RESET did not return the mmwDemo prompt ({boot[-80:]!r})"
+            )
         if self.radar is not None:
-            try:
-                self.radar.stopSensor()
-            except Exception as exc:  # noqa: BLE001
-                print("Warning: stopSensor failed:", exc)
-        if self.dca is not None:
-            try:
-                self.dca.stream_stop()
-            except Exception:
-                pass
+            self.radar.initial_frame_sent = False
+            self.radar._cli_down = False
+        return boot
+
+    def _stop_radar_cli(self) -> None:
+        """One sensorStop. If it does not finish, reboot over DCA AR_RESET."""
+        if self._radar_cli_stopped:
+            return
+        self._radar_cli_stopped = True
+        if self.radar is None:
+            return
+        try:
+            resp = self.radar.stopSensor()
+        except Exception as exc:  # noqa: BLE001
+            print("Warning: stopSensor failed:", exc)
+            resp = b""
+        if b"done" in (resp or b"").lower():
+            return
+        try:
+            self._reboot_radar_over_dca()
+            resp = self.radar._cli_cmd("sensorStop", settle_s=2.0)
+            print(f"Radar CLI: sensorStop after AR_RESET → {resp!r}", flush=True)
+        except Exception as exc:  # noqa: BLE001
+            print("Warning: DCA AR_RESET recovery failed:", exc)
+
+    def _stop_dca_stream(self) -> None:
+        if self._dca_stream_stopped:
+            return
+        self._dca_stream_stopped = True
+        if self.dca is None:
+            return
+        try:
+            self.dca.stream_stop()
+        except Exception:
+            pass
+        time.sleep(0.15)
+
+    def stop(self) -> None:
+        """Stop radar + DCA once. A second sensorStop while the first is in flight silences the CLI."""
+        if self._did_stop:
+            return
+        self._did_stop = True
+        self._stop_radar_cli()
+        self._stop_dca_stream()
 
     def save(self, out_dir: Path | str = DEFAULT_OUT_DIR) -> CaptureMetadata:
         """Write raw .bin, complex .npy, and metadata.json under out_dir/<timestamp>/."""
@@ -465,19 +536,25 @@ class RadarIQCollector:
         return self._iq
 
     def close(self) -> None:
-        """Release serial and UDP resources."""
+        """Release serial and UDP resources; pause so XDS110 can re-enumerate."""
+        try:
+            self.stop()
+        except Exception:
+            pass
         if self.radar is not None:
             try:
-                self.radar.cli_port.close()
+                self.radar.close()
             except Exception:
                 pass
             self.radar = None
+            # CLI port stays open on purpose (see radars._CLI_PORTS).
         if self.dca is not None:
             try:
                 self.dca.close()
             except Exception:
                 pass
             self.dca = None
+            time.sleep(0.2)
 
     def _raw_to_iq(self, raw: np.ndarray) -> np.ndarray:
         """Convert packed int16 LVDS buffer to complex64 frames (Q-first / SDK)."""
@@ -588,7 +665,9 @@ class RadarIQCollector:
             sock = self.dca.data_socket
             sock.settimeout(0.2)
             try:
-                while not recv_stop.is_set() and not stop_event.is_set():
+                # Keep draining until after sensorStop. Leaving on stop_event
+                # fills the LVDS path and MmwDemo_stopSensor never prints Done.
+                while not recv_stop.is_set():
                     try:
                         data, _ = sock.recvfrom(4096)
                         if len(data) > 10:
@@ -628,6 +707,21 @@ class RadarIQCollector:
             pass
         start_reply = self.radar.startSensor()
         print(f"Radar: sensorStart → {start_reply!r}")
+        if b"done" not in (start_reply or b"").lower():
+            # Do not pulse DTR here. A reset while the part may still be
+            # chirping is what forces a power cycle.
+            print("Radar: sensorStart silent — resend cfg once, no DTR reset")
+            self.radar._cli_down = False
+            self.radar._configure_radar(self.radar.config)
+            self.radar.setFrameCfg(self.num_frames)
+            self.radar.initial_frame_sent = False
+            start_reply = self.radar.startSensor()
+            print(f"Radar: sensorStart retry → {start_reply!r}")
+            if b"done" not in (start_reply or b"").lower():
+                raise RuntimeError(
+                    f"sensorStart was not acknowledged ({start_reply!r}). "
+                    "CLI stayed silent, so no LVDS frames will arrive."
+                )
 
         idx = 0
         preview_n = 0
@@ -692,6 +786,8 @@ class RadarIQCollector:
                     if raw is not None:
                         break
                     time.sleep(0.01)
+                if stop_event.is_set():
+                    break
                 if raw is None:
                     miss += 1
                     have = sum(max(0, len(p) - 10) for p in packet_buf)
@@ -700,13 +796,19 @@ class RadarIQCollector:
                             f"Radar: waiting LVDS "
                             f"(miss={miss}, have={have}/{bytes_needed} B, pkts={len(packet_buf)})"
                         )
-                    # One quick recovery if sensor never came up.
-                    if miss == 2 and have == 0:
-                        print("Radar: no UDP yet — quick cfg + sensorStart retry")
+                    # Sensor never acknowledged, or acknowledged but still no LVDS.
+                    # Reconfigure at most twice; then stop instead of spinning forever.
+                    if have == 0 and miss in (4, 8):
+                        print("Radar: no UDP yet — reconfigure and sensorStart")
                         try:
-                            self.radar.stopSensor()
+                            resp = self.radar.stopSensor()
                         except Exception:
-                            pass
+                            resp = b""
+                        if b"done" not in (resp or b"").lower():
+                            try:
+                                self._reboot_radar_over_dca()
+                            except Exception as exc:
+                                print("Radar: AR_RESET during reconfigure failed:", exc)
                         self.radar._configure_radar(self.radar.config)
                         try:
                             self.radar.setFrameCfg(self.num_frames)
@@ -719,6 +821,11 @@ class RadarIQCollector:
                         packet_buf.clear()
                         retry = self.radar.startSensor()
                         print(f"Radar: sensorStart retry → {retry!r}")
+                    if have == 0 and miss >= 12:
+                        raise RuntimeError(
+                            "No DCA1000 UDP packets after sensorStart. "
+                            "CLI did not stay in the demo, or LVDS is not streaming."
+                        )
                     continue
                 miss = 0
                 try:
@@ -755,11 +862,16 @@ class RadarIQCollector:
                 elif on_frame is not None:
                     on_frame(preview_n - 1)
         finally:
-            recv_stop.set()
-            thr.join(timeout=2.0)
-            if f is not None:
-                f.close()
-            self.stop()
+            # sensorStop while UDP is still being read, then drop the reader,
+            # then tell the FPGA to stop recording.
+            try:
+                self._stop_radar_cli()
+            finally:
+                recv_stop.set()
+                thr.join(timeout=2.0)
+                if f is not None:
+                    f.close()
+                self.stop()
         return idx
 
 
@@ -854,7 +966,94 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Less console output.",
     )
+    p.add_argument(
+        "--preview-cycles",
+        type=int,
+        default=0,
+        help="Repeat the web-UI preview/stop sequence this many times, then exit.",
+    )
+    p.add_argument(
+        "--preview-seconds",
+        type=float,
+        default=2.5,
+        help="How long each --preview-cycles iteration streams before stop.",
+    )
     return p
+
+
+def run_preview_cycles(
+    *,
+    cycles: int,
+    hold_s: float,
+    cli_port: str,
+    data_port: str,
+    radar_cfg: Path,
+    dca_cfg: Path,
+    host_ip: str,
+    dca_ip: str,
+    frame_period_ms: float = 200.0,
+) -> int:
+    """
+    Same radar sequence as the web UI, repeated in one process:
+    connect → configure → stream_to_session → stop → close, without unplugging.
+    """
+
+    class _Gate:
+        session_dir = None
+        t0_perf = 0.0
+
+        def enabled(self) -> bool:
+            return False
+
+    failures = 0
+    for i in range(cycles):
+        print(f"==== preview cycle {i + 1}/{cycles} ====", flush=True)
+        collector = RadarIQCollector(
+            cli_port=cli_port,
+            data_port=data_port,
+            radar_cfg=radar_cfg,
+            dca_cfg=dca_cfg,
+            host_ip=host_ip,
+            dca_ip=dca_ip,
+            verbose=False,
+        )
+        stop = threading.Event()
+        frames: list[int] = []
+        try:
+            collector.connect()
+            collector.configure(0, frame_period_ms=frame_period_ms)
+            worker = threading.Thread(
+                target=collector.stream_to_session,
+                kwargs={
+                    "stop_event": stop,
+                    "record_gate": _Gate(),
+                    "on_frame": frames.append,
+                },
+                name=f"radar-cycle-{i + 1}",
+                daemon=True,
+            )
+            worker.start()
+            time.sleep(hold_s)
+            stop.set()
+            worker.join(timeout=30.0)
+            alive = worker.is_alive()
+            print(
+                f"cycle {i + 1}: frames={len(frames)} stop_returned={not alive}",
+                flush=True,
+            )
+            if alive or not frames:
+                failures += 1
+        except Exception as exc:
+            failures += 1
+            print(f"cycle {i + 1} failed: {exc}", flush=True)
+            traceback.print_exc()
+        finally:
+            try:
+                collector.close()
+            except Exception as exc:
+                print(f"cycle {i + 1} close: {exc}", flush=True)
+    print(f"preview cycles done: {cycles - failures}/{cycles} ok", flush=True)
+    return 0 if failures == 0 else 1
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -882,6 +1081,18 @@ def main(argv: Optional[list[str]] = None) -> int:
         print("Error: --cli-port and --data-port are required (or use --dry-run / --list-ports).")
         list_com_ports()
         return 2
+
+    if args.preview_cycles > 0:
+        return run_preview_cycles(
+            cycles=args.preview_cycles,
+            hold_s=args.preview_seconds,
+            cli_port=args.cli_port,
+            data_port=args.data_port,
+            radar_cfg=args.radar_cfg,
+            dca_cfg=args.dca_cfg,
+            host_ip=args.host_ip,
+            dca_ip=args.dca_ip,
+        )
 
     collector = RadarIQCollector(
         cli_port=args.cli_port,

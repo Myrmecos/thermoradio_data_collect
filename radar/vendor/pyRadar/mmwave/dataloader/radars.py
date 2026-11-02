@@ -28,6 +28,44 @@ import math
 
 MAGIC_WORD_ARRAY = np.array([2, 1, 4, 3, 6, 5, 8, 7])
 MAGIC_WORD = b'\x02\x01\x04\x03\x06\x05\x08\x07'
+
+# Kept open for the life of the process. Closing the XDS110 Application UART
+# drops DTR and soft-resets the IWR1843; doing that while it is streaming
+# leaves the CLI silent (sensorStart → b'') until a power cycle.
+_CLI_PORTS: dict = {}
+
+
+def _read_until_prompt(ser, timeout_s, idle_after_s=None) -> bytes:
+    """Read until the demo prompt. idle_after_s bails out early when nothing arrives."""
+    buf = b""
+    start = time.time()
+    deadline = start + timeout_s
+    saw = False
+    while time.time() < deadline:
+        try:
+            n = ser.in_waiting
+            chunk = ser.read(n) if n else b""
+        except Exception:
+            break
+        if chunk:
+            saw = True
+            buf += chunk
+            if b"mmwdemo:/>" in buf.lower():
+                time.sleep(0.05)
+                try:
+                    n = ser.in_waiting
+                    if n:
+                        buf += ser.read(n)
+                except Exception:
+                    pass
+                break
+        elif idle_after_s is not None and not saw and time.time() - start > idle_after_s:
+            break
+        else:
+            time.sleep(0.02)
+    return buf
+
+
 MSG_DETECTED_POINTS = 1
 MSG_RANGE_PROFILE = 2
 MSG_NOISE_PROFILE = 3
@@ -62,9 +100,25 @@ class TI:
         self.data_loc=data_loc
         self.data_baud=data_baud
         if connect:
-            self.cli_port = serial.Serial(cli_loc, cli_baud)
+            self.cli_port = self._acquire_cli(cli_loc, cli_baud)
             # self.data_port = serial.Serial(data_loc, data_baud,timeout=2)
             self.connected = True
+            if self._cli_reused:
+                # Port stayed open across Stop, so DTR did not reset the chip.
+                try:
+                    n = self.cli_port.in_waiting
+                    if n:
+                        self.cli_port.read(n)
+                except Exception:
+                    pass
+            else:
+                # First open in this process pulses DTR. Wait out the banner
+                # before any cfg byte, or the demo stops answering.
+                boot = self._drain_boot()
+                if boot and self.verbose:
+                    print(boot)
+                if boot and b"mmwdemo:/>" not in boot.lower():
+                    print(f"Radar CLI: boot text without prompt: {boot[-120:]!r}")
         self.data_buf=[]
         self.data_process_handle=None
         self.sdk_version = sdk_version
@@ -77,49 +131,165 @@ class TI:
             self._initialize(config_file)
 
     def __del__(self):
-        print("Stop sensor, Close com port")
         try:
             self.close()
         except Exception:
             pass
 
     def close(self):
-        """End connection between radar and machine
+        """Drop this handle. The COM port stays open so the next Start is not a reset."""
+        self.cli_port = None
+        self.connected = False
 
-        Returns:
-            None
-
-        """
-        #self.cli_port.write('sensorStop\n'.encode())
-        if getattr(self, "cli_port", None) is not None:
+    def _invalidate_cli(self):
+        port = getattr(self, "cli_port", None)
+        self.cli_port = None
+        self.connected = False
+        self._cli_down = True
+        for key, ser in list(_CLI_PORTS.items()):
+            if ser is port:
+                _CLI_PORTS.pop(key, None)
+        if port is not None:
             try:
-                self.cli_port.close()
+                port.close()
             except Exception:
                 pass
-        # self.data_port.close()
 
-    def _cli_cmd(self, cmd, settle_s=0.06):
-        """Fast CLI write (Visualizer-style short settle). No multi-second Done poll."""
-        self.cli_port.write((cmd + "\r\n").encode())
-        time.sleep(settle_s)
+    def _acquire_cli(self, cli_loc, cli_baud):
+        key = str(cli_loc).upper()
+        ser = _CLI_PORTS.get(key)
+        if ser is not None:
+            try:
+                if ser.is_open:
+                    self._cli_reused = True
+                    print(f"Radar CLI: reusing {cli_loc} (no DTR reset)")
+                    return ser
+            except Exception:
+                pass
+            _CLI_PORTS.pop(key, None)
+        ser = serial.Serial(cli_loc, cli_baud, timeout=0.05)
+        _CLI_PORTS[key] = ser
+        self._cli_reused = False
+        return ser
+
+    def _drain_boot(self, timeout_s=2.5):
+        """Read the post-reset banner. Return immediately if the CLI is already up."""
+        return _read_until_prompt(
+            self.cli_port, timeout_s, idle_after_s=1.2
+        )
+
+    @classmethod
+    def await_boot_prompt(cls, cli_loc, timeout_s=6.0) -> bytes:
+        """Read mmwDemo:/> from the process-lifetime CLI port. Used after AR_RESET."""
+        key = str(cli_loc).upper()
+        ser = _CLI_PORTS.get(key)
+        if ser is None or not getattr(ser, "is_open", False):
+            ser = serial.Serial(cli_loc, 115200, timeout=0.05)
+            _CLI_PORTS[key] = ser
+        return _read_until_prompt(ser, timeout_s, idle_after_s=None)
+
+    def _cli_cmd(self, cmd, settle_s=1.0):
+        """
+        Send one CLI line and read until Done / Error / prompt.
+
+        settle_s is the timeout. The next command must not be sent before Done;
+        a fixed 60 ms sleep drops replies and the demo stops answering (b'').
+        """
+        timeout_s = float(settle_s) if settle_s and settle_s > 0.2 else 1.0
         try:
-            n = self.cli_port.in_waiting
-            buf = self.cli_port.read(n) if n else b""
+            waiting = self.cli_port.in_waiting
+            if waiting:
+                self.cli_port.read(waiting)
         except Exception:
-            buf = b""
+            pass
+        try:
+            self.cli_port.write((cmd + "\r\n").encode())
+            self.cli_port.flush()
+        except Exception:
+            # Unplug or a dead handle: drop it so the next Start opens a new port.
+            self._invalidate_cli()
+            raise
+        buf = b""
+        deadline = time.time() + timeout_s
+        while time.time() < deadline:
+            try:
+                n = self.cli_port.in_waiting
+                if n:
+                    buf += self.cli_port.read(n)
+            except Exception:
+                break
+            low = buf.lower()
+            # Prompt alone is not enough — Done/Error is what the next command waits on.
+            if b"done" in low or b"error" in low:
+                time.sleep(0.04)
+                try:
+                    n = self.cli_port.in_waiting
+                    if n:
+                        buf += self.cli_port.read(n)
+                except Exception:
+                    pass
+                break
+            time.sleep(0.02)
         if self.verbose:
             print(">>> " + cmd)
             print(buf)
+        elif b"done" not in buf.lower():
+            print(f"Radar CLI: no Done for {cmd!r} → {buf!r}")
         return buf
 
+    def _pulse_reset(self):
+        """One XDS110 DTR pulse, then wait for the demo prompt. Last resort only."""
+        port = self.cli_port
+        if port is None:
+            return b""
+        try:
+            port.dtr = False
+            time.sleep(0.1)
+            port.dtr = True
+        except Exception as exc:
+            print(f"Radar CLI: DTR reset failed: {exc}")
+            return b""
+        boot = self._drain_boot(timeout_s=4.0)
+        print(f"Radar CLI: DTR reset, boot {boot[-120:]!r}")
+        return boot
+
+    def _ensure_stopped(self):
+        """
+        Send sensorStop exactly once.
+
+        While LVDS is running, the SDK demo's MmwDemo_stopSensor often never
+        prints Done (it waits forever on the frame-stop semaphore). A second
+        sensorStop or a DTR pulse then leaves the UART at b''. The caller
+        reboots the chip with DCA1000 AR_RESET; this method does not.
+        """
+        if getattr(self, "_cli_down", False) or self.cli_port is None:
+            return b""
+        resp = self._cli_cmd("sensorStop", settle_s=1.5)
+        if b"done" in (resp or b"").lower():
+            self._cli_down = False
+            print(f"Radar CLI: sensorStop → {resp!r}")
+            return resp
+        print(f"Radar CLI: sensorStop without Done: {resp!r}")
+        return resp
+
     def _configure_radar(self, config):
-        # Send full .cfg except sensorStart. Keep it fast (~0.06s/cmd).
+        # Sensor must be stopped before a new .cfg. Commands are one-at-a-time.
+        stopped = self._ensure_stopped()
+        if b"done" not in (stopped or b"").lower():
+            raise RuntimeError(
+                "Radar CLI did not answer sensorStop. "
+                "Refusing to send .cfg into a silent UART "
+                "(that leaves sensorStart at b'' and the preview on Waiting)."
+            )
         for i in config:
             if i == "" or (i and i[0] == "%"):
                 continue
-            if i.strip() == "sensorStart":
-                break
-            self._cli_cmd(i, settle_s=0.06)
+            stripped = i.strip()
+            if stripped == "sensorStart" or stripped == "sensorStop":
+                continue
+            resp = self._cli_cmd(i, settle_s=1.2)
+            if b"done" not in (resp or b"").lower():
+                self._cli_cmd(i, settle_s=1.5)
         self.initial_frame_sent = False
 
     def _initialize(self, config_file='./xwr18xx_profile.cfg'):
@@ -187,7 +357,7 @@ class TI:
     def setFrameCfg(self,num_frames):
         self.num_frames=num_frames
         i=f'frameCfg {self.chirp_start_idx} {self.chirp_end_idx} {self.num_loops} {self.num_frames} {self.frame_periodicity} {self.trigger_select} {self.trigger_delay}'
-        return self._cli_cmd(i, settle_s=0.08)
+        return self._cli_cmd(i, settle_s=1.2)
 
     
     def startSensor(self):
@@ -195,25 +365,20 @@ class TI:
             start_cmd = 'sensorStart 0'
         else:
             start_cmd = 'sensorStart'
-        # Slightly longer settle so we can see Done / Error -1.
-        resp = self._cli_cmd(start_cmd, settle_s=0.2)
-        time.sleep(0.05)
-        try:
-            n = self.cli_port.in_waiting
-            if n:
-                resp += self.cli_port.read(n)
-        except Exception:
-            pass
+        resp = self._cli_cmd(start_cmd, settle_s=2.5)
         if resp and b"full configuration" in resp.lower():
             print("Radar CLI: re-sending .cfg then sensorStart")
             self._configure_radar(self.config)
             self.initial_frame_sent = False
-            resp = self._cli_cmd("sensorStart", settle_s=0.2)
-        self.initial_frame_sent = True
+            resp = self._cli_cmd("sensorStart", settle_s=2.5)
+        # Only a Done reply means chirps (and LVDS) are actually running.
+        self.initial_frame_sent = b"done" in (resp or b"").lower()
+        if not self.initial_frame_sent:
+            print(f"Radar CLI: sensorStart not acknowledged: {resp!r}")
         return resp
 
     def stopSensor(self):
-        return self._cli_cmd("sensorStop", settle_s=0.08)
+        return self._ensure_stopped()
 
     def _read_buffer(self):
         """
