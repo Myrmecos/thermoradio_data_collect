@@ -53,6 +53,20 @@
         </label>
       </div>
 
+      <h2>Session labels</h2>
+      <p class="hint">Written to <code>info.json</code> when recording starts. Users / activities come from <code>data/experiment.json</code>.</p>
+      <div class="fields">
+        <label>User
+          <select id="sessionUser"></select>
+        </label>
+        <label>Activity
+          <select id="sessionActivity"></select>
+        </label>
+        <label class="full">Others
+          <input id="sessionOthers" type="text" placeholder="optional notes" />
+        </label>
+      </div>
+
       <div class="actions">
         <button type="button" class="btn" id="btnPreview">Start preview</button>
         <button type="button" class="btn primary" id="btnRecord">Start recording</button>
@@ -116,6 +130,6 @@
     </section>
   </main>
 
-  <script src="/static/app.js?v=thermalhz"></script>
+  <script src="/static/app.js?v=infojson2"></script>
 </body>
 </html>

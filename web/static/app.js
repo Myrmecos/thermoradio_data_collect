@@ -70,7 +70,48 @@
       depth_fps: Number($("depthFps").value) || 8,
       radar_fps: Number($("radarFps").value) || 8,
       thermal_fps: Number($("thermalFps").value) || 8,
+      user: Number($("sessionUser").value) || 0,
+      activity: ($("sessionActivity").value || "").trim(),
+      others: ($("sessionOthers").value || "").trim(),
     };
+  }
+
+  async function loadExperiment() {
+    const userSel = $("sessionUser");
+    const actSel = $("sessionActivity");
+    if (!userSel || !actSel) return;
+    try {
+      const res = await fetch("/api/experiment");
+      const data = await res.json();
+      const users = data.users || { 0: "user0" };
+      const activities = data.activities || [];
+      userSel.innerHTML = "";
+      Object.keys(users)
+        .sort((a, b) => Number(a) - Number(b))
+        .forEach((id) => {
+          const opt = document.createElement("option");
+          opt.value = id;
+          opt.textContent = `${id} - ${users[id]}`;
+          userSel.appendChild(opt);
+        });
+      if ([...userSel.options].some((o) => o.value === "0")) userSel.value = "0";
+      actSel.innerHTML = "";
+      const placeholder = document.createElement("option");
+      placeholder.value = "";
+      placeholder.textContent = "(select activity)";
+      actSel.appendChild(placeholder);
+      activities.forEach((name) => {
+        const opt = document.createElement("option");
+        opt.value = name;
+        opt.textContent = name;
+        actSel.appendChild(opt);
+      });
+    } catch (err) {
+      appendLog(`Failed to load experiment.json: ${err}`);
+      userSel.innerHTML = '<option value="0">0 - user0</option>';
+      actSel.innerHTML =
+        '<option value="">(select activity)</option><option value="sitting">sitting</option><option value="standing">standing</option><option value="walking">walking</option>';
+    }
   }
 
   function updateLiveHint() {
@@ -361,13 +402,18 @@
   }
 
   async function startRecording() {
+    const body = modalityBody();
+    if (!body.activity) {
+      appendLog("Select an activity before recording.");
+      return;
+    }
     if (!capturing) clearFrames();
     btnRecord.disabled = true;
     try {
       const res = await fetch("/api/record/start", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(modalityBody()),
+        body: JSON.stringify(body),
       });
       const data = await res.json();
       if (!data.ok) {
@@ -507,6 +553,7 @@
     })
     .catch(() => {})
     .finally(() => {
+      loadExperiment();
       refreshSessions();
       connectWs();
     });

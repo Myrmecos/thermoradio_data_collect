@@ -36,6 +36,11 @@ from web.replay import ReplayController, list_sessions, load_session_index  # no
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 DATA_ROOT = THERMO_ROOT / "data"
+EXPERIMENT_PATH = DATA_ROOT / "experiment.json"
+DEFAULT_EXPERIMENT = {
+    "users": {"0": "user0"},
+    "activities": ["sitting", "standing", "walking"],
+}
 
 preview_hub = PreviewHub(min_interval_s=0.05)
 
@@ -141,6 +146,9 @@ class StartRequest(BaseModel):
     depth_fps: float = 5.0
     radar_fps: float = 5.0
     thermal_fps: float = 4.0
+    activity: str = ""
+    others: str = ""
+    user: int = 0
 
 
 class ReplayStartRequest(BaseModel):
@@ -256,6 +264,11 @@ async def get_state() -> dict[str, Any]:
     }
 
 
+@app.get("/api/experiment")
+async def api_experiment() -> dict[str, Any]:
+    return {"ok": True, **load_experiment()}
+
+
 @app.get("/api/sessions")
 async def api_sessions() -> dict[str, Any]:
     return {"sessions": list_sessions(DATA_ROOT)}
@@ -317,8 +330,49 @@ async def api_replay_speed(req: ReplaySpeedRequest) -> dict[str, Any]:
     return {"ok": True, "replay": _get_replay().set_speed(req.speed)}
 
 
+def load_experiment() -> dict[str, Any]:
+    if not EXPERIMENT_PATH.is_file():
+        EXPERIMENT_PATH.parent.mkdir(parents=True, exist_ok=True)
+        EXPERIMENT_PATH.write_text(
+            json.dumps(DEFAULT_EXPERIMENT, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        return dict(DEFAULT_EXPERIMENT)
+    try:
+        data = json.loads(EXPERIMENT_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        return dict(DEFAULT_EXPERIMENT)
+    users = data.get("users") or DEFAULT_EXPERIMENT["users"]
+    activities = data.get("activities") or DEFAULT_EXPERIMENT["activities"]
+    if not isinstance(users, dict):
+        users = dict(DEFAULT_EXPERIMENT["users"])
+    if not isinstance(activities, list):
+        activities = list(DEFAULT_EXPERIMENT["activities"])
+    return {
+        "users": {str(k): str(v) for k, v in users.items()},
+        "activities": [str(a) for a in activities],
+    }
+
+
+def _apply_session_labels(cfg: SessionConfig, req: StartRequest) -> Optional[str]:
+    """Copy activity/others/user onto cfg. Return error string if invalid."""
+    exp = load_experiment()
+    activity = (req.activity or "").strip()
+    others = (req.others or "").strip()
+    user = int(req.user)
+    allowed = {str(a) for a in exp["activities"]}
+    if activity and activity not in allowed:
+        return f"Unknown activity {activity!r}; allowed: {sorted(allowed)}"
+    if str(user) not in exp["users"]:
+        return f"Unknown user id {user}; known: {sorted(exp['users'])}"
+    cfg.activity = activity
+    cfg.others = others
+    cfg.user = user
+    return None
+
+
 def _cfg_from_request(req: StartRequest) -> SessionConfig:
-    return SessionConfig(
+    cfg = SessionConfig(
         thermal=req.thermal,
         radar=req.radar,
         rgb=req.rgb,
@@ -334,6 +388,10 @@ def _cfg_from_request(req: StartRequest) -> SessionConfig:
         thermal_fps=max(0.1, float(req.thermal_fps)),
         data_root=DATA_ROOT,
     )
+    err = _apply_session_labels(cfg, req)
+    if err:
+        raise ValueError(err)
+    return cfg
 
 
 def _make_orchestrator(cfg: SessionConfig) -> SessionOrchestrator:
@@ -409,6 +467,11 @@ async def api_record_start(req: StartRequest) -> dict[str, Any]:
                     "recording": True,
                     "session": str(_orch.session_dir),
                 }
+            label_err = _apply_session_labels(_orch.config, req)
+            if label_err:
+                return {"ok": False, "error": label_err}
+            if not (_orch.config.activity or "").strip():
+                return {"ok": False, "error": "Select an activity before recording"}
             try:
                 session = _orch.start_recording()
             except Exception as exc:  # noqa: BLE001
@@ -421,7 +484,12 @@ async def api_record_start(req: StartRequest) -> dict[str, Any]:
                 "session": str(session),
             }
 
-        cfg = _cfg_from_request(req)
+        try:
+            cfg = _cfg_from_request(req)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+        if not (cfg.activity or "").strip():
+            return {"ok": False, "error": "Select an activity before recording"}
         if not any((cfg.thermal, cfg.radar, cfg.rgb, cfg.depth)):
             return {"ok": False, "error": "Select at least one modality"}
         preview_hub.clear()

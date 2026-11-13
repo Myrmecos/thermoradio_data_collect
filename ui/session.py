@@ -116,6 +116,10 @@ class SessionConfig:
     depth_fps: float = 5.0
     radar_fps: float = 5.0
     thermal_fps: float = 4.0
+    # Written to session info.json when recording starts.
+    activity: str = ""
+    others: str = ""
+    user: int = 0
     data_root: Path = DEFAULT_DATA_ROOT
 
 
@@ -236,14 +240,28 @@ class SessionOrchestrator:
                 "radar": self.config.radar_fps,
                 "thermal": self.config.thermal_fps,
             },
+            "activity": self.config.activity,
+            "others": self.config.others,
+            "user": int(self.config.user),
             "recording": True,
             "modalities": {},
         }
         (self.session_dir / "session.json").write_text(
             json.dumps(meta, indent=2), encoding="utf-8"
         )
+        info = {
+            "activity": str(self.config.activity or ""),
+            "others": str(self.config.others or ""),
+            "user": int(self.config.user),
+        }
+        (self.session_dir / "info.json").write_text(
+            json.dumps(info, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
         self._record.flag.set()
-        self._log(f"Recording armed → {self.session_dir}")
+        self._log(
+            f"Recording armed → {self.session_dir} "
+            f"(user={info['user']}, activity={info['activity']!r})"
+        )
         for m, on in selected.items():
             if on and self._modality_status.get(m, {}).get("status") not in (
                 "error",
