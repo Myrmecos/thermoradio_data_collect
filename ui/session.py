@@ -18,8 +18,38 @@ from typing import Any, Callable, Optional
 
 THERMO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_DATA_ROOT = THERMO_ROOT / "data"
+RADAR_CFG_DIR = THERMO_ROOT / "radar" / "configs"
+
+# Preset keys used by web / Tk UI (values are filenames under radar/configs/).
+RADAR_CFG_PRESETS: dict[str, str] = {
+    "baseline": "iwr1843_lvds.cfg",
+    "human5m": "iwr1843_lvds_human5m.cfg",
+}
+DEFAULT_RADAR_CFG_PRESET = "human5m"
 
 _REALSENSE_STREAM_FPS = (5, 6, 15, 30, 60)
+
+
+def resolve_radar_cfg(spec: str | Path | None = None) -> Path:
+    """Map UI preset name or path to an existing .cfg file."""
+    if spec is None or str(spec).strip() == "":
+        key = DEFAULT_RADAR_CFG_PRESET
+    else:
+        key = str(spec).strip()
+    lower = key.lower().replace("\\", "/")
+    if lower in RADAR_CFG_PRESETS:
+        path = RADAR_CFG_DIR / RADAR_CFG_PRESETS[lower]
+    elif lower.endswith(".cfg") and "/" not in lower and "\\" not in key:
+        path = RADAR_CFG_DIR / key
+    else:
+        path = Path(key)
+        if not path.is_file() and not path.is_absolute():
+            cand = RADAR_CFG_DIR / path.name
+            if cand.is_file():
+                path = cand
+    if not path.is_file():
+        raise FileNotFoundError(f"Radar config not found: {spec!r} → {path}")
+    return path.resolve()
 
 
 def _pick_realsense_stream_fps(rgb_fps: float, depth_fps: float) -> int:
@@ -78,6 +108,8 @@ class SessionConfig:
     depth: bool = True
     radar_cli_port: str = "COM8"
     radar_data_port: str = "COM9"
+    # Preset key ("human5m" / "baseline") or path to a .cfg under radar/configs/.
+    radar_cfg: str = DEFAULT_RADAR_CFG_PRESET
     thermal_port: str = "COM6"
     realsense_serial: str = ""
     rgb_fps: float = 5.0
@@ -194,6 +226,8 @@ class SessionOrchestrator:
             "t0_perf": t0,
             "radar_cli_port": self.config.radar_cli_port,
             "radar_data_port": self.config.radar_data_port,
+            "radar_cfg": self.config.radar_cfg,
+            "radar_cfg_path": str(resolve_radar_cfg(self.config.radar_cfg)),
             "thermal_port": self.config.thermal_port,
             "realsense_serial": self.config.realsense_serial,
             "rates_hz": {
@@ -326,15 +360,17 @@ class SessionOrchestrator:
         try:
             from radar.collect import RadarIQCollector
 
+            radar_cfg = resolve_radar_cfg(self.config.radar_cfg)
             collector = RadarIQCollector(
                 cli_port=self.config.radar_cli_port,
                 data_port=self.config.radar_data_port,
+                radar_cfg=radar_cfg,
                 verbose=False,
             )
             collector.connect()
             period_ms = 1000.0 / max(0.1, float(self.config.radar_fps))
             collector.configure(num_frames=0, frame_period_ms=period_ms)
-            self._log(f"Radar frame period {period_ms:.1f} ms")
+            self._log(f"Radar cfg {radar_cfg.name}, frame period {period_ms:.1f} ms")
             self._emit("radar", self._live_label(), frames=0)
             n = collector.stream_to_session(
                 stop_event=self._stop,
@@ -371,13 +407,17 @@ class SessionOrchestrator:
                 if status == "not_ready":
                     self._log(f"Thermal not ready: {reason}")
 
+            def _thermal_frame(i: int, hz: float = 0.0) -> None:
+                extra = {"frames": i + 1}
+                if hz and hz > 0:
+                    extra["hz"] = round(float(hz), 2)
+                self._emit("thermal", self._live_label(), **extra)
+
             result = collector.stream_to_session(
                 stop_event=self._stop,
                 record_gate=self._record,
                 target_fps=self.config.thermal_fps,
-                on_frame=lambda i: self._emit(
-                    "thermal", self._live_label(), frames=i + 1
-                ),
+                on_frame=_thermal_frame,
                 on_status=_thermal_status,
                 on_preview=self._preview if self.on_preview else None,
             )

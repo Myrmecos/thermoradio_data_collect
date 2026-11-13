@@ -2,21 +2,37 @@
 
 | File | Role |
 |------|------|
-| [`iwr1843_lvds.cfg`](iwr1843_lvds.cfg) | Chirp / frame / demo CLI sent to the IWR1843 over UART |
+| [`iwr1843_lvds.cfg`](iwr1843_lvds.cfg) | **Default** baseline LVDS capture (kept unchanged) |
+| [`iwr1843_lvds_human5m.cfg`](iwr1843_lvds_human5m.cfg) | 5 m human-detail profile (finer range + walk-capable Doppler) |
 | [`dca1000_cf.json`](dca1000_cf.json) | DCA1000 Ethernet capture settings (raw LVDS → PC) |
 
 ThermoRadio records **raw ADC I/Q** via the DCA1000. On-device CFAR / AoA / FOV commands mainly affect the SDK **demo UART point cloud**, not the shape of the LVDS cube — except that `profileCfg` / `chirpCfg` / `frameCfg` / `channelCfg` / `adc*` / `lvdsStreamCfg` define what is sampled and streamed.
 
 ---
 
-## Current sensing goal
+## Sensing goals (compare profiles)
 
-Human sensing roughly **0.5–5 m**:
+Both profiles keep \(R_\max \approx 5.0\) m via \(R_\max = c \cdot f_s / (2 \cdot S)\) with \(S=60\) MHz/µs, \(f_s=2000\) ksps.
 
-- Max range from chirp: \(R_\max = c \cdot f_s / (2 \cdot S)\)
-- With `freqSlopeConst=60` MHz/µs, `digOutSampleRate=2000` ksps → **\(R_\max \approx 5.0\) m**
-- Range resolution with 64 samples → **~7.8 cm**
-- Soft gate near range in processing if you want a hard 0.5 m floor; `cfarFovCfg` also sets 0.5–5.0 m for the demo detector
+| | `iwr1843_lvds.cfg` (baseline) | `iwr1843_lvds_human5m.cfg` |
+|--|------------------------------|----------------------------|
+| Range resolution \(\Delta R\) | ~**7.8 cm** (64 @ 2000 ksps) | ~**4.9 cm** (128 @ 2500 ksps) |
+| \(R_\max\) | ~5.0 m | ~6.25 m (FOV still gated 0.5–5 m) |
+| Unambiguous \(v_\max\) (3TX TDM) | ~**0.32 m/s** | ~**1.5 m/s** |
+| Doppler bin \(\Delta v\) | ~2.0 cm/s (32 loops) | ~4.8 cm/s (64 loops) |
+| LVDS bytes / frame | 96 KiB | 384 KiB |
+| Best for | Presence / very slow motion | Walking / gestures / body detail within 5 m |
+
+`human5m` keeps chirp RF bandwidth ≤ **4 GHz** (IWR1843). A first draft with 128 samples @ 2000 ksps / `rampEndTime=72` hit ~4.32 GHz and failed with `sensorStart → Error -1`.
+
+The default is **not** ideal for “人体细节” once people walk: \(v_\max\) clips below typical gait, and 7.8 cm bins are coarse for limbs. Switch with:
+
+```powershell
+.\.venv\Scripts\python.exe radar\collect.py --cli-port COM8 --data-port COM9 `
+  --radar-cfg radar\configs\iwr1843_lvds_human5m.cfg --frames 5
+```
+
+Web / Tk UI default preset is **`human5m`** (dropdown also offers `baseline`). CLI `radar/collect.py` still defaults to `iwr1843_lvds.cfg` unless you pass `--radar-cfg`.
 
 ---
 

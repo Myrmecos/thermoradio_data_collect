@@ -48,6 +48,55 @@ _status: dict[str, Any] = {
     "logs": [],
 }
 _ws_loop: Optional[asyncio.AbstractEventLoop] = None
+
+# Thermal JPEG encode used to run on the UART capture thread and capped
+# collection at ~4.7 Hz. Keep only the latest grid and render on a side thread.
+_thermal_preview_lock = threading.Lock()
+_thermal_preview_grid: Any = None
+_thermal_preview_event = threading.Event()
+_thermal_preview_stop = threading.Event()
+_thermal_preview_thread: Optional[threading.Thread] = None
+
+
+def _thermal_preview_worker() -> None:
+    global _thermal_preview_grid
+    import numpy as np
+
+    while not _thermal_preview_stop.is_set():
+        if not _thermal_preview_event.wait(timeout=0.2):
+            continue
+        _thermal_preview_event.clear()
+        with _thermal_preview_lock:
+            grid = _thermal_preview_grid
+            _thermal_preview_grid = None
+        if grid is None:
+            continue
+        try:
+            preview_hub.publish_bgr("thermal", thermal_grid_to_bgr(np.asarray(grid)))
+        except Exception as exc:  # noqa: BLE001
+            _append_log(f"Thermal preview error: {exc}")
+
+
+def _ensure_thermal_preview_worker() -> None:
+    global _thermal_preview_thread
+    if _thermal_preview_thread is not None and _thermal_preview_thread.is_alive():
+        return
+    _thermal_preview_stop.clear()
+    _thermal_preview_thread = threading.Thread(
+        target=_thermal_preview_worker,
+        name="thermal-preview",
+        daemon=True,
+    )
+    _thermal_preview_thread.start()
+
+
+def _queue_thermal_preview(grid: Any) -> None:
+    global _thermal_preview_grid
+    _ensure_thermal_preview_worker()
+    with _thermal_preview_lock:
+        # latest-wins; drop backlog so capture is never waiting on JPEG
+        _thermal_preview_grid = grid
+    _thermal_preview_event.set()
 _ws_clients: set[WebSocket] = set()
 _ws_clients_lock = threading.Lock()
 
@@ -84,6 +133,8 @@ class StartRequest(BaseModel):
     depth: bool = True
     radar_cli_port: str = "COM8"
     radar_data_port: str = "COM9"
+    # "human5m" (default) | "baseline" | path/filename under radar/configs/
+    radar_cfg: str = "human5m"
     thermal_port: str = "COM6"
     realsense_serial: str = ""
     rgb_fps: float = 5.0
@@ -163,7 +214,7 @@ def _on_preview(modality: str, payload: Any) -> None:
                 bgr = thermal_message_bgr(title, str(payload.get("reason", "")))
                 preview_hub.publish_bgr("thermal", bgr, meta=payload)
             else:
-                preview_hub.publish_bgr("thermal", thermal_grid_to_bgr(payload))
+                _queue_thermal_preview(payload)
     except Exception as exc:
         _append_log(f"Preview error ({modality}): {exc}")
 
@@ -274,6 +325,7 @@ def _cfg_from_request(req: StartRequest) -> SessionConfig:
         depth=req.depth,
         radar_cli_port=req.radar_cli_port.strip() or "COM8",
         radar_data_port=req.radar_data_port.strip() or "COM9",
+        radar_cfg=(req.radar_cfg.strip() or "human5m"),
         thermal_port=req.thermal_port.strip() or "COM6",
         realsense_serial=req.realsense_serial.strip(),
         rgb_fps=max(0.1, float(req.rgb_fps)),

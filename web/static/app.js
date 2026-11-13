@@ -13,13 +13,16 @@
     rgb: $("stRgb"),
     depth: $("stDepth"),
   };
-  // Client-side measured preview Hz from WebSocket frame arrivals (no capture load).
+  // Collection Hz from status frame counters (saved/accepted frames), not JPEG
+  // arrivals: preview encode/WS can lag and under-report thermal especially.
   const hzTrack = {
-    thermal: { times: [], hz: null, status: "idle", frames: null, error: null },
-    radar: { times: [], hz: null, status: "idle", frames: null, error: null },
-    rgb: { times: [], hz: null, status: "idle", frames: null, error: null },
-    depth: { times: [], hz: null, status: "idle", frames: null, error: null },
+    thermal: { hz: null, hzT0: null, hzN0: null, status: "idle", frames: null, error: null },
+    radar: { hz: null, hzT0: null, hzN0: null, status: "idle", frames: null, error: null },
+    rgb: { hz: null, hzT0: null, hzN0: null, status: "idle", frames: null, error: null },
+    depth: { hz: null, hzT0: null, hzN0: null, status: "idle", frames: null, error: null },
   };
+  // Replay has no per-frame status counters; fall back to JPEG arrival timing.
+  const previewHzTimes = { thermal: [], radar: [], rgb: [], depth: [] };
   const HZ_WINDOW_MS = 2000;
 
   const btnPreview = $("btnPreview");
@@ -60,6 +63,7 @@
       depth: $("modDepth").checked,
       radar_cli_port: $("cliPort").value.trim(),
       radar_data_port: $("dataPort").value.trim(),
+      radar_cfg: $("radarCfg").value || "human5m",
       thermal_port: $("thermalPort").value.trim(),
       realsense_serial: $("rsSerial").value.trim(),
       rgb_fps: Number($("rgbFps").value) || 8,
@@ -128,15 +132,54 @@
     el.textContent = text;
   }
 
+  function resetHz(modality) {
+    const tr = hzTrack[modality];
+    if (!tr) return;
+    tr.hz = null;
+    tr.hzT0 = null;
+    tr.hzN0 = null;
+    previewHzTimes[modality] = [];
+  }
+
+  function noteCollectionHz(modality, frames) {
+    const tr = hzTrack[modality];
+    if (!tr || frames == null || !Number.isFinite(Number(frames))) return;
+    const n = Number(frames);
+    const now = performance.now();
+    if (tr.hzT0 == null || tr.hzN0 == null || n < tr.hzN0) {
+      tr.hzT0 = now;
+      tr.hzN0 = n;
+      return;
+    }
+    const dt = (now - tr.hzT0) / 1000;
+    const dn = n - tr.hzN0;
+    if (dt >= 0.4 && dn >= 1) {
+      tr.hz = dn / dt;
+      if (dt >= 2.0) {
+        tr.hzT0 = now;
+        tr.hzN0 = n;
+      }
+    }
+  }
+
   function setStatus(modality, status, extra = {}) {
     const tr = hzTrack[modality];
     if (!tr) return;
     tr.status = status;
-    if (extra.frames != null) tr.frames = extra.frames;
     if (Object.prototype.hasOwnProperty.call(extra, "error")) tr.error = extra.error || null;
-    if (status === "idle" || status === "stopped" || status === "starting") {
-      tr.times = [];
-      tr.hz = null;
+    if (status === "idle" || status === "stopped" || status === "starting" || status === "not_ready") {
+      resetHz(modality);
+    }
+    if (extra.frames != null) {
+      tr.frames = extra.frames;
+      if (status === "live" || status === "preview" || status === "recording") {
+        // Prefer server-measured collection Hz when provided.
+        if (extra.hz != null && Number.isFinite(Number(extra.hz))) {
+          tr.hz = Number(extra.hz);
+        } else if (!replaying) {
+          noteCollectionHz(modality, extra.frames);
+        }
+      }
     }
     renderStatus(modality);
   }
@@ -145,12 +188,13 @@
     const tr = hzTrack[modality];
     if (!tr) return;
     const now = performance.now();
-    tr.times.push(now);
+    const times = previewHzTimes[modality] || (previewHzTimes[modality] = []);
+    times.push(now);
     const cutoff = now - HZ_WINDOW_MS;
-    while (tr.times.length && tr.times[0] < cutoff) tr.times.shift();
-    if (tr.times.length >= 2) {
-      const dt = (tr.times[tr.times.length - 1] - tr.times[0]) / 1000;
-      tr.hz = dt > 1e-6 ? (tr.times.length - 1) / dt : null;
+    while (times.length && times[0] < cutoff) times.shift();
+    if (times.length >= 2) {
+      const dt = (times[times.length - 1] - times[0]) / 1000;
+      tr.hz = dt > 1e-6 ? (times.length - 1) / dt : null;
     }
     renderStatus(modality);
   }
@@ -161,7 +205,8 @@
     img.src = `data:image/jpeg;base64,${jpegB64}`;
     img.classList.add("show");
     img.closest(".stage")?.classList.add("has-frame");
-    notePreviewHz(modality);
+    // Live capture Hz comes from status frame counters; JPEG timing is replay-only.
+    if (replaying) notePreviewHz(modality);
   }
 
   function clearFrames() {
@@ -170,10 +215,7 @@
       img.removeAttribute("src");
       img.closest(".stage")?.classList.remove("has-frame");
     });
-    Object.keys(hzTrack).forEach((k) => {
-      hzTrack[k].times = [];
-      hzTrack[k].hz = null;
-    });
+    Object.keys(hzTrack).forEach((k) => resetHz(k));
   }
 
   function applyReplayState(st) {

@@ -230,6 +230,9 @@ class ThermalCollector:
             idx = 0
             preview_n = 0
             last_tick = -1e9
+            hz_t0 = time.perf_counter()
+            hz_n0 = 0
+            meas_hz = 0.0
             buf = ""
             f_ts = None
             writer = None
@@ -288,12 +291,18 @@ class ThermalCollector:
                     except ValueError:
                         continue
                     last_tick = now
+                    preview_n += 1
+                    hz_dt = now - hz_t0
+                    if hz_dt >= 0.5:
+                        meas_hz = (preview_n - hz_n0) / hz_dt
+                        if hz_dt >= 2.0:
+                            hz_t0 = now
+                            hz_n0 = preview_n
                     if on_preview is not None:
                         try:
                             on_preview("thermal", grid)
                         except Exception:
                             pass
-                    preview_n += 1
                     if _ensure_writer() and out_dir is not None and writer is not None and f_ts is not None:
                         np.save(out_dir / f"frame_{idx:06d}.npy", grid)
                         tof = {
@@ -310,18 +319,30 @@ class ThermalCollector:
                         )
                         f_ts.flush()
                         if on_frame is not None:
-                            on_frame(idx)
+                            on_frame(idx, meas_hz)
                         idx += 1
                     elif on_frame is not None:
-                        on_frame(preview_n - 1)
+                        on_frame(preview_n - 1, meas_hz)
             finally:
                 if f_ts is not None:
                     f_ts.close()
-                    _write_status({"frames": idx, "ready": True})
+                    _write_status(
+                        {
+                            "frames": idx,
+                            "ready": True,
+                            "measured_hz": round(float(meas_hz), 3),
+                            "target_fps": float(target_fps),
+                        }
+                    )
         finally:
             ser.close()
 
-        return {"ready": True, "reason": reason, "frames": idx}
+        return {
+            "ready": True,
+            "reason": reason,
+            "frames": idx,
+            "measured_hz": round(float(meas_hz), 3),
+        }
 
     def _probe_ready(self) -> tuple[bool, str]:
         try:

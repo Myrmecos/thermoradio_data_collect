@@ -48,6 +48,8 @@ Open **http://127.0.0.1:8765** — same Start/Stop + modality controls as the de
 
 Per-modality **frame rates (Hz)** default to **5** for RGB/depth/radar (aligned with the radar `.cfg` 200 ms period). RGB/depth are software-throttled from the RealSense stream; radar overrides `frameCfg` periodicity (`1000/radar_fps` ms, clamped ≥ 50 ms).
 
+**Radar profile** (web / Tk): default **`human5m`** (`radar/configs/iwr1843_lvds_human5m.cfg`, ~3.9 cm / \(v_\max\)~1.5 m/s). Switch to **`baseline`** for the original `iwr1843_lvds.cfg`. Written into `session.json` as `radar_cfg` / `radar_cfg_path`.
+
 ### Desktop Tkinter UI
 
 ```powershell

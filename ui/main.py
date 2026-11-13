@@ -39,6 +39,7 @@ class CaptureApp(tk.Tk):
         self.var_data = tk.StringVar(value="COM9")
         self.var_thermal_port = tk.StringVar(value="COM6")
         self.var_rs_serial = tk.StringVar(value="")
+        self.var_radar_cfg = tk.StringVar(value="human5m")
         self.var_rgb_fps = tk.StringVar(value="5")
         self.var_depth_fps = tk.StringVar(value="5")
         self.var_radar_fps = tk.StringVar(value="5")
@@ -106,6 +107,14 @@ class CaptureApp(tk.Tk):
         ttk.Entry(frm_ports, textvariable=self.var_rs_serial, width=18).grid(
             row=1, column=3, sticky="w"
         )
+        ttk.Label(frm_ports, text="Radar cfg").grid(row=2, column=0, sticky="e", padx=4)
+        ttk.Combobox(
+            frm_ports,
+            textvariable=self.var_radar_cfg,
+            values=("human5m", "baseline"),
+            state="readonly",
+            width=16,
+        ).grid(row=2, column=1, sticky="w", padx=4, pady=2)
 
         frm_ctrl = ttk.Frame(self)
         frm_ctrl.pack(fill="x", **pad)
@@ -200,6 +209,7 @@ class CaptureApp(tk.Tk):
             depth=bool(self.var_depth.get()),
             radar_cli_port=self.var_cli.get().strip() or "COM8",
             radar_data_port=self.var_data.get().strip() or "COM9",
+            radar_cfg=self.var_radar_cfg.get().strip() or "human5m",
             thermal_port=self.var_thermal_port.get().strip() or "COM6",
             realsense_serial=self.var_rs_serial.get().strip(),
             rgb_fps=_fps(self.var_rgb_fps, 5.0),

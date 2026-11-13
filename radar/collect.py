@@ -796,6 +796,16 @@ class RadarIQCollector:
                             f"Radar: waiting LVDS "
                             f"(miss={miss}, have={have}/{bytes_needed} B, pkts={len(packet_buf)})"
                         )
+                    # Incomplete first/partial frame that never reaches bytes_needed
+                    # (UDP gap) would otherwise stall forever at have>0.
+                    if 0 < have < bytes_needed and miss >= 3:
+                        print(
+                            f"Radar: drop incomplete LVDS frame "
+                            f"({have}/{bytes_needed} B), resync",
+                            flush=True,
+                        )
+                        packet_buf.clear()
+                        have = 0
                     # Sensor never acknowledged, or acknowledged but still no LVDS.
                     # Reconfigure at most twice; then stop instead of spinning forever.
                     if have == 0 and miss in (4, 8):
