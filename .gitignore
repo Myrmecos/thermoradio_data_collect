@@ -1,6 +1,7 @@
 ﻿# ThermoRadio data captures
 data/
 __pycache__/
+radar/__pycache__/
 *.pyc
 *.bin
 *.npy
